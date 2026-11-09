@@ -34,3 +34,7 @@ User::User(int id, const char* login_str, const char* password_hash_str,
 User::~User() {
 	// std::array автоматически очищается при удалении объекта
 }
+
+int User::getId() {
+	return id;
+}

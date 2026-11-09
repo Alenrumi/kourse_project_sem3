@@ -16,5 +16,6 @@ class User {
 public:
 	User(int);
 	User(int, const char*, const char*, const char*, const char*, const char*, const char*, const char*);
+	int getId();
 	~User();
 };

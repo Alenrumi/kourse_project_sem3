@@ -44,6 +44,7 @@ string getPasswordWindows() {
 User authorization(sql::Connection* con) {
     SetConsoleCP(65001);
     SetConsoleOutputCP(65001);
+    system("cls");
     try {
         con->setSchema("logins");
         unique_ptr<sql::PreparedStatement> pstmt(
@@ -66,6 +67,9 @@ User authorization(sql::Connection* con) {
 			}
 			cout << "Добро пожаловать, " << res->getString("name") << " " << res->getString("surname") << "!\n";
 			return User(res->getInt("id"), login.c_str(), Hash(password).c_str(), res->getString("user_rights").c_str(), res->getString("name").c_str(), res->getString("surname").c_str(), res->getString("phone").c_str(), res->getString("created_at").c_str());
+        }
+        else {
+            return User(-1);
         }
     }
     catch (sql::SQLException& e) {
