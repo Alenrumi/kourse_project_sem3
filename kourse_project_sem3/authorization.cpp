@@ -3,11 +3,18 @@
 #include <mysql/jdbc.h>
 #include <windows.h>
 #include <string>
+#include <chrono>
+#include <format>
 #include "authorization.h"
 #include "user.h"
 #include <conio.h>
 
 using namespace std;
+
+string getSqlDateTime() {
+    auto now = std::chrono::system_clock::now();
+    return std::format("{:%Y-%m-%d}", now);
+}
 
 string getPasswordWindows() {
     string password = "";
@@ -34,29 +41,47 @@ string getPasswordWindows() {
     return password;
 }
 
-User authorisation(sql::Connection* con) {
+User authorization(sql::Connection* con) {
+    SetConsoleCP(65001);
+    SetConsoleOutputCP(65001);
     try {
         con->setSchema("logins");
         unique_ptr<sql::PreparedStatement> pstmt(
-            con->prepareStatement("SELECT id, user_rights, name, surname, phone, is_blocked, created_at FROM logins WHERE login = ? AND password_hash = ?")
+            con->prepareStatement("SELECT id, user_rights, name, surname, phone, is_blocked, created_at FROM users WHERE login = ? AND password_hash = ?")
         );
-        string login, password, password_hash;
+        string login, password;
         cout << "---АВТОРИЗАЦИЯ---\n";
-
+        cout << "Логин: ";
+        cin >> login;
+        cin.ignore(1000, '\n');
+        cout << "Пароль: ";
+        password = getPasswordWindows();
+        pstmt->setString(1, login);
+        pstmt->setString(2, Hash(password));
+        unique_ptr<sql::ResultSet> res(pstmt->executeQuery());
+        if (res->next()) {
+			if (res->getBoolean("is_blocked")) {
+				cout << "Ваш аккаунт заблокирован. Обратитесь к администратору.\n";
+				return User(-1);
+			}
+			cout << "Добро пожаловать, " << res->getString("name") << " " << res->getString("surname") << "!\n";
+			return User(res->getInt("id"), login.c_str(), Hash(password).c_str(), res->getString("user_rights").c_str(), res->getString("name").c_str(), res->getString("surname").c_str(), res->getString("phone").c_str(), res->getString("created_at").c_str());
+        }
     }
     catch (sql::SQLException& e) {
         cerr << " Ошибка MySQL: " << e.what() << std::endl;
         cerr << " Код ошибки: " << e.getErrorCode() << std::endl;
+        return User(-1);
     }
 }
 
-void registerу(sql::Connection* con) {
-	SetConsoleCP(65001);
-	SetConsoleOutputCP(65001);
+void registerUser(sql::Connection* con) {  // ✓ Исправлено имя функции
+    SetConsoleCP(65001);
+    SetConsoleOutputCP(65001);
     try {
-		con->setSchema("logins");
+        con->setSchema("logins");
         unique_ptr<sql::PreparedStatement> pstmt(
-            con->prepareStatement("INSERT INTO users (login, password_hash, user_rights, name, surname, phone, is_blocked) VALUES (?, ?, ?, ?, ?, ?, ?)")
+            con->prepareStatement("INSERT INTO users (login, password_hash, user_rights, name, surname, phone, is_blocked, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
         );
         string name, surname, login, password, password_hash, phone;
         system("cls");
@@ -73,15 +98,17 @@ void registerу(sql::Connection* con) {
         cout << "Номер телефона: ";
         cin >> phone;
         password_hash = Hash(password);
-		pstmt->setString(1, login);
-		pstmt->setString(2, password_hash);
+        string date = getSqlDateTime();
+
+        pstmt->setString(1, login);
+        pstmt->setString(2, password_hash);
         pstmt->setString(3, string("Client"));
         pstmt->setString(4, name);
         pstmt->setString(5, surname);
         pstmt->setString(6, phone);
         pstmt->setBoolean(7, false);
-		pstmt->executeUpdate();
-            
+        pstmt->setString(8, date);
+        pstmt->executeUpdate();
     }
     catch (sql::SQLException& e) {
         std::cerr << " Ошибка MySQL: " << e.what() << std::endl;

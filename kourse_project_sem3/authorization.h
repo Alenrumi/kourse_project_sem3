@@ -1,9 +1,15 @@
 #pragma once
+#include <mysql/jdbc.h>
+#include "user.h"
 
 using namespace std;
 
-User authorisation(sql::Connection*);
+User authorization(sql::Connection*);
 
-void registerу(sql::Connection*);
+void registerUser(sql::Connection*);
 
 string Hash(string);
+
+string getSqlDateTime();
+
+string getPasswordWindows();

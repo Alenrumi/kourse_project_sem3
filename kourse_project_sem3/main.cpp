@@ -10,6 +10,7 @@ int main() {
 	SetConsoleCP(60051);
 	SetConsoleOutputCP(60051);
 
-	registerу(connectToDatabase().get());
+	//registerUser(connectToDatabase().get());
+	authorization(connectToDatabase().get());
 	return 0;
 }
