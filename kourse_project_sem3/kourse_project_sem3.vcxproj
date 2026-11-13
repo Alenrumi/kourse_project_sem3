@@ -165,11 +165,16 @@
     <ClCompile Include="authorization.cpp" />
     <ClCompile Include="bd.cpp" />
     <ClCompile Include="main.cpp" />
+    <ClCompile Include="menuItem.cpp" />
+    <ClCompile Include="restaurant.cpp" />
     <ClCompile Include="user.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="authorization.h" />
     <ClInclude Include="bd.h" />
+    <ClInclude Include="menuItem.h" />
+    <ClInclude Include="restaurant.h" />
+    <ClInclude Include="ui.h" />
     <ClInclude Include="user.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

@@ -7,14 +7,14 @@ using namespace std;
 
 User::User(int id) {
 	this->id = id;
-	login.fill('\0');
-	password_hash.fill('\0');
-	user_rights.fill('\0');
-	name.fill('\0');
-	surname.fill('\0');
-	phone.fill('\0');
-	is_blocked = true;
-	created_at.fill('\0');
+	this->login.fill('\0');
+	this->password_hash.fill('\0');
+	this->user_rights.fill('\0');
+	this->name.fill('\0');
+	this->surname.fill('\0');
+	this->phone.fill('\0');
+	this->is_blocked = true;
+	this->created_at.fill('\0');
 }
 
 User::User(int id, const char* login_str, const char* password_hash_str,
@@ -36,5 +36,27 @@ User::~User() {
 }
 
 int User::getId() {
-	return id;
+	return this->id;
+}
+
+string User::getFullName() {
+	string fullname, name(this->name.data()), surname(this->surname.data());
+	fullname = name + " " + surname;
+	return fullname;
+}
+
+string User::getPhone() {
+	return string(this->phone.data());
+}
+
+string User::getDate() {
+	return string(this->created_at.data());
+}
+
+void User::blockUser() {
+	this->is_blocked = 1;
+}
+
+string User::getRights() {
+	return string(this->user_rights.data());
 }

@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <string>
 
 using namespace std;
 
@@ -17,5 +18,10 @@ public:
 	User(int);
 	User(int, const char*, const char*, const char*, const char*, const char*, const char*, const char*);
 	int getId();
+	string getFullName();
+	string getPhone();
+	string getDate();
+	void blockUser();
+	string getRights();
 	~User();
 };
