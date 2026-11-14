@@ -108,6 +108,12 @@ public:
 
 		cout << "+-----+---------------------------+----------+-----------+-----------------+--------+\n";
 	}
+	// Вспомогательная функция - заполнение текста до нужной визуальной длины с учетом кириллицы
+	static string padRight(string text, int width) {
+		int vLen = visualLength(text);
+		if (vLen >= width) return text;
+		return text + string(width - vLen, ' ');
+	}
 
 private:
 	// Подсчёт визуальной длины строки (русские символы = 2 позиции)
@@ -131,15 +137,14 @@ private:
 		return ss.str();
 	}
 
-	// Вспомогательная функция - центрирование текста
+	// Вспомогательная функция - центрирование текста с учетом кириллицы
 	static string centerText(string text, int width) {
-		int padding = (width - text.length()) / 2;
-		return string(padding, ' ') + text + string(width - text.length() - padding, ' ');
+		int vLen = visualLength(text);
+		int padding = (width - vLen) / 2;
+		if (padding < 0) padding = 0;
+		int rightPadding = width - vLen - padding;
+		if (rightPadding < 0) rightPadding = 0;
+		return string(padding, ' ') + text + string(rightPadding, ' ');
 	}
 
-	// Вспомогательная функция - заполнение текста до нужной длины
-	static string padRight(string text, int width) {
-		if (text.length() >= width) return text.substr(0, width);
-		return text + string(width - text.length(), ' ');
-	}
 };
