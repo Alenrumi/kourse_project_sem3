@@ -12,6 +12,7 @@
 #include "authorization.h"
 #include "restaurant.h"
 #include "bd.h"
+#include "admin.h"
 #include "ui.h"
 #include "order.h" // Подключаем наш новый класс заказов
 
@@ -39,7 +40,6 @@ struct CourierOrderInfo {
 
 void menuClient(User user);
 void menuCourier(User user);
-void menuAdmin();
 void handleRestaurantMenu(Restaurant* restaurant, sql::Connection* con, int clientId);
 void showOrderDetails(sql::Connection* con, int orderId);
 void handleClientOrders(sql::Connection* con, int clientId, bool isActiveView);
@@ -152,30 +152,13 @@ void menuClient(User user) {
 	}
 }
 
-void menuAdmin() {
-	system("cls");
-	UIManager::printMenuHeader("Меню администратора");
-
-	while (1) {
-		UIManager::printMenuItem(1, "Управление ресторанами");
-		UIManager::printMenuItem(2, "Управление пользователями");
-		UIManager::printMenuItem(3, "Статистика");
-		UIManager::printMenuItem(0, "Выход");
-		cout << "\nВаш выбор: ";
-		int choice;
-		cin >> choice;
-
-		if (choice == 0) break;
-	}
-}
-
 // Функция работы с меню ресторана и корзиной
 void handleRestaurantMenu(Restaurant* restaurant, sql::Connection* con, int clientId) {
 	vector<unique_ptr<MenuItem>> menuItems;
 	try {
 		con->setSchema("logins");
 		unique_ptr<sql::PreparedStatement> pstmt(
-			con->prepareStatement("SELECT * FROM dishes WHERE restaurant_id = ?")
+			con->prepareStatement("SELECT * FROM dishes WHERE restaurant_id = ? AND is_active = 1")
 		);
 		pstmt->setInt(1, restaurant->getId());
 		unique_ptr<sql::ResultSet> res(pstmt->executeQuery());

@@ -52,7 +52,7 @@ vector <Restaurant> getRestaurants(sql::Connection* con) {
 	vector <Restaurant> restaurants;
 	try {
 		std::unique_ptr<sql::Statement> stmt(con->createStatement());
-		std::unique_ptr<sql::ResultSet> res(stmt->executeQuery("SELECT * FROM restaurants"));
+		std::unique_ptr<sql::ResultSet> res(stmt->executeQuery("SELECT * FROM restaurants WHERE is_active = 1"));
 		while (res->next()) {
 			int id = res->getInt("restaurant_id");
 			string name = res->getString("name");
