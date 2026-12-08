@@ -1,4 +1,4 @@
 #pragma once
 
 // Главное меню администратора
-void menuAdmin();
+void menuAdmin(int adminId);

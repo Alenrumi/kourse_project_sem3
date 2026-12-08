@@ -15,9 +15,9 @@ int OrderItem::getQuantity() const {
 
 
 // --- Реализация Order ---
-Order::Order(int clientId, int restaurantId, string deliveryAddress, double totalPrice, const map<int, int>& cart)
+Order::Order(int clientId, int restaurantId, string deliveryAddress, double totalPrice, const map<int, int>& cart, string comment)
     : orderId(-1), clientId(clientId), restaurantId(restaurantId),
-    status("Новый"), deliveryAddress(deliveryAddress), totalPrice(totalPrice) {
+    status("Новый"), deliveryAddress(deliveryAddress), totalPrice(totalPrice), comment(comment) {
 
     // Превращаем нашу std::map<dish_id, quantity> в вектор объектов OrderItem
     for (const auto& pair : cart) {
@@ -31,13 +31,14 @@ bool Order::saveToDatabase(sql::Connection* con) {
 
         // 1. Сохраняем шапку заказа в таблицу orders
         unique_ptr<sql::PreparedStatement> pstmtOrder(
-            con->prepareStatement("INSERT INTO orders (client_id, restaurant_id, status, delivery_address, total_price) VALUES (?, ?, ?, ?, ?)")
+            con->prepareStatement("INSERT INTO orders (client_id, restaurant_id, status, delivery_address, total_price, comment) VALUES (?, ?, ?, ?, ?, ?)")
         );
         pstmtOrder->setInt(1, clientId);
         pstmtOrder->setInt(2, restaurantId);
         pstmtOrder->setString(3, status);
         pstmtOrder->setString(4, deliveryAddress);
         pstmtOrder->setDouble(5, totalPrice);
+        pstmtOrder->setString(6, comment);
         pstmtOrder->executeUpdate();
 
         // 2. Получаем сгенерированный базой данных order_id для только что созданного заказа

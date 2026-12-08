@@ -13,6 +13,7 @@
 #include "authorization.h"
 
 using namespace std;
+using namespace UI;
 
 // ====================== СТРУКТУРЫ ======================
 
@@ -35,6 +36,7 @@ struct AdminOrder {
     int restaurantId = 0;
     string restaurantName, clientName, status, address, createdAt;
     double total = 0.0;
+    string comment;
 };
 
 struct OrderItemInfo {
@@ -42,6 +44,7 @@ struct OrderItemInfo {
     string name;
     int qty = 0;
     double price = 0.0;
+    string comment;
 };
 
 struct AdminUser {
@@ -548,7 +551,7 @@ static vector<AdminOrder> loadOrders(sql::Connection* con, const string& status,
         unique_ptr<sql::PreparedStatement> ps(con->prepareStatement(
             "SELECT o.order_id, o.restaurant_id, r.name AS rest_name, "
             "CONCAT(u.name, ' ', u.surname) AS client_name, o.status, o.delivery_address, "
-            "o.total_price, o.created_at "
+            "o.total_price, o.created_at, o.comment "
             "FROM orders o "
             "JOIN restaurants r ON o.restaurant_id = r.restaurant_id "
             "JOIN users u ON o.client_id = u.id "
@@ -569,6 +572,7 @@ static vector<AdminOrder> loadOrders(sql::Connection* con, const string& status,
             o.address = res->getString("delivery_address");
             o.total = res->getDouble("total_price");
             o.createdAt = res->getString("created_at");
+            o.comment = res->getString("comment");
             list.push_back(o);
         }
     }
@@ -814,6 +818,7 @@ static void orderDetails(sql::Connection* con, int orderId) {
         cout << "Клиент:   " << o.clientName << "\n";
         cout << "Статус:   " << o.status << "\n";
         cout << "Адрес:    " << o.address << "\n";
+        cout << "Комментарий: " << (o.comment.empty() ? "нет" : o.comment) << "\n";
         cout << "Сумма:    " << toStr(o.total, 2) << " BYN\n";
         cout << "Создан:   " << o.createdAt.substr(0, 16) << "\n\n";
         printItems(items);
@@ -913,7 +918,7 @@ static vector<AdminUser> loadUsers(sql::Connection* con, const string& surnameFi
 static void printUserList(const vector<AdminUser>& list) {
     vector<int> w = { 5, 30, 15, 15, 15, 12 };
     printSeparator(w);
-    printRow(w, { "No", "ФИО", "Логин", "Телефон", "Роль", "Статус" });
+    printRow(w, { "No", "ФИ", "Логин", "Телефон", "Роль", "Статус" });
     printSeparator(w);
     for (size_t i = 0; i < list.size(); i++) {
         const AdminUser& u = list[i];
@@ -1128,9 +1133,65 @@ static void usersMenu(sql::Connection* con) {
     }
 }
 
+// Смена пароля администратора: сначала старый, затем новый дважды
+static void changePassword(sql::Connection* con, int adminId) {
+    system("cls");
+    UIManager::printMenuHeader("Смена пароля");
+    try {
+        unique_ptr<sql::PreparedStatement> ps(con->prepareStatement("SELECT password_hash FROM users WHERE id = ?"));
+        ps->setInt(1, adminId);
+        unique_ptr<sql::ResultSet> res(ps->executeQuery());
+        if (!res->next()) {
+            UIManager::printError("Пользователь не найден.");
+            waitKey();
+            return;
+        }
+        string storedHash = res->getString("password_hash");
+
+        cout << "Текущий пароль: ";
+        string current = getPasswordWindows();
+        if (Hash(current) != storedHash) {
+            UIManager::printError("Неверный текущий пароль!");
+            waitKey();
+            return;
+        }
+
+        cout << "\nНовый пароль: ";
+        string p1 = getPasswordWindows();
+        cout << "\nПовторите новый пароль: ";
+        string p2 = getPasswordWindows();
+
+        if (p1.empty()) {
+            UIManager::printError("Пароль не может быть пустым!");
+            waitKey();
+            return;
+        }
+        if (p1 != p2) {
+            UIManager::printError("Пароли не совпадают!");
+            waitKey();
+            return;
+        }
+        if (p1 == current) {
+            UIManager::printError("Новый пароль совпадает со старым!");
+            waitKey();
+            return;
+        }
+
+        unique_ptr<sql::PreparedStatement> up(con->prepareStatement("UPDATE users SET password_hash = ? WHERE id = ?"));
+        up->setString(1, Hash(p1));
+        up->setInt(2, adminId);
+        up->executeUpdate();
+        UIManager::printSuccess("Пароль изменен.");
+    }
+    catch (sql::SQLException& e) {
+        UIManager::printError(string("Ошибка смены пароля: ") + e.what());
+    }
+    waitKey();
+}
+
 // ====================== ГЛАВНОЕ МЕНЮ АДМИНИСТРАТОРА ======================
 
-void menuAdmin() {
+void menuAdmin(int adminId) {
     auto con = connectToDatabase();
     if (!con) {
         UIManager::printError("Не удалось подключиться к базе данных!");
@@ -1144,6 +1205,7 @@ void menuAdmin() {
         UIManager::printMenuItem(1, "Рестораны и блюда");
         UIManager::printMenuItem(2, "Заказы");
         UIManager::printMenuItem(3, "Пользователи");
+        UIManager::printMenuItem(4, "Сменить пароль");
         UIManager::printMenuItem(0, "Выход");
 
         string input = readLine("\nВаш выбор: ");
@@ -1151,6 +1213,7 @@ void menuAdmin() {
         else if (input == "1") restaurantsMenu(con.get());
         else if (input == "2") ordersMenu(con.get());
         else if (input == "3") usersMenu(con.get());
+        else if (input == "4") changePassword(con.get(), adminId);
         else {
             UIManager::printError("Неверный выбор!");
             waitKey();

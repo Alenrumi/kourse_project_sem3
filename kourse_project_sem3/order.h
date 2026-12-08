@@ -29,10 +29,11 @@ private:
     string deliveryAddress;
     double totalPrice;
     vector<OrderItem> items;
+    string comment;
 
 public:
     // Конструктор принимает данные клиента, ресторана, адрес, сумму и текущую корзину (std::map)
-    Order(int clientId, int restaurantId, string deliveryAddress, double totalPrice, const map<int, int>& cart);
+    Order(int clientId, int restaurantId, string deliveryAddress, double totalPrice, const map<int, int>& cart, string comment);
 
     ~Order() = default;
 
@@ -41,4 +42,5 @@ public:
 
     int getOrderId() const { return orderId; }
     string getStatus() const { return status; }
+    string getComment() const { return comment; }
 };

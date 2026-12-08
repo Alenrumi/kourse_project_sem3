@@ -175,6 +175,7 @@
     <ClInclude Include="admin.h" />
     <ClInclude Include="authorization.h" />
     <ClInclude Include="bd.h" />
+    <ClInclude Include="exceptions.h" />
     <ClInclude Include="menuItem.h" />
     <ClInclude Include="order.h" />
     <ClInclude Include="restaurant.h" />
