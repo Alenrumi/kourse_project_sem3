@@ -6,11 +6,14 @@
 #include <iomanip>
 #include <cctype>
 #include <cstdlib>
+#include <functional>
 #include <mysql/jdbc.h>
 #include "admin.h"
 #include "bd.h"
 #include "ui.h"
 #include "authorization.h"
+#include "exceptions.h"
+#include "historyBuffer.h"
 
 using namespace std;
 using namespace UI;
@@ -62,7 +65,11 @@ static void dishesMenu(sql::Connection* con, const AdminRestaurant& r);
 static string readLine(const string& prompt) {
     cout << prompt;
     string s;
-    getline(cin, s);
+    if (!getline(cin, s)) {
+        // Поток ввода закрыт (например, Ctrl+Z и Enter): выходим, чтобы меню не зацикливались
+        cout << "\nВвод завершен, программа закрывается.\n";
+        exit(0);
+    }
     while (!s.empty() && (s.back() == '\r' || s.back() == ' ')) s.pop_back();
     size_t start = s.find_first_not_of(' ');
     return start == string::npos ? "" : s.substr(start);
@@ -75,7 +82,7 @@ static bool parseDouble(string s, double& out) {
         out = stod(s, &pos);
         return pos == s.size();
     }
-    catch (...) { return false; }
+    catch (const std::exception&) { return false; }
 }
 
 static bool readDouble(const string& prompt, double& out) {
@@ -89,7 +96,7 @@ static bool readInt(const string& prompt, int& out) {
         out = stoi(s, &pos);
         return pos == s.size();
     }
-    catch (...) { return false; }
+    catch (const std::exception&) { return false; }
 }
 
 // Разбирает номер строки; возвращает 0, если номер неверный
@@ -99,7 +106,7 @@ static int parseIndex(const string& s, int maxIndex) {
         int v = stoi(s, &pos);
         if (pos == s.size() && v >= 1 && v <= maxIndex) return v;
     }
-    catch (...) {}
+    catch (const std::exception&) {}
     return 0;
 }
 
@@ -116,6 +123,30 @@ static bool confirm(const string& question) {
 }
 
 static void waitKey() { system("pause"); }
+
+// Выполняет действие меню. Ошибки из функций ловятся здесь,
+// показываются пользователю, и меню продолжает работать
+static void runAction(const function<void()>& action) {
+    try {
+        action();
+    }
+    catch (const StorageException& e) {
+        UIManager::printError(string("Ошибка данных: ") + e.what());
+        waitKey();
+    }
+    catch (const InputValidationException& e) {
+        UIManager::printError(string("Ошибка ввода: ") + e.what());
+        waitKey();
+    }
+    catch (const OrderException& e) {
+        UIManager::printError(string("Ошибка заказа: ") + e.what());
+        waitKey();
+    }
+    catch (const sql::SQLException& e) {
+        UIManager::printError(string("Ошибка базы данных: ") + e.what());
+        waitKey();
+    }
+}
 
 static string toStr(double v, int prec) {
     stringstream ss;
@@ -172,8 +203,7 @@ static vector<AdminRestaurant> loadRestaurants(sql::Connection* con) {
         }
     }
     catch (sql::SQLException& e) {
-        UIManager::printError(string("Ошибка загрузки ресторанов: ") + e.what());
-        waitKey();
+        throw StorageException(string("Ошибка загрузки ресторанов: ") + e.what());
     }
     return list;
 }
@@ -201,14 +231,10 @@ static void addRestaurant(sql::Connection* con) {
     bool ratingOk = readDouble("Рейтинг (от 0 до 5): ", rating);
 
     if (name.empty() || address.empty() || cuisine.empty()) {
-        UIManager::printError("Все поля должны быть заполнены!");
-        waitKey();
-        return;
+        throw InputValidationException("Все поля должны быть заполнены!");
     }
     if (!ratingOk || rating < 0 || rating > 5) {
-        UIManager::printError("Некорректный рейтинг!");
-        waitKey();
-        return;
+        throw InputValidationException("Некорректный рейтинг!");
     }
     try {
         unique_ptr<sql::PreparedStatement> ps(con->prepareStatement(
@@ -218,11 +244,12 @@ static void addRestaurant(sql::Connection* con) {
         ps->setString(3, cuisine);
         ps->setDouble(4, rating);
         ps->executeUpdate();
-        UIManager::printSuccess("Ресторан добавлен.");
     }
     catch (sql::SQLException& e) {
-        UIManager::printError(string("Не удалось добавить ресторан: ") + e.what());
+        throw StorageException(string("Не удалось добавить ресторан: ") + e.what());
     }
+    recordAction("Ресторан", "Добавлен ресторан \"" + name + "\" (" + cuisine + ")");
+    UIManager::printSuccess("Ресторан добавлен.");
     waitKey();
 }
 
@@ -241,9 +268,7 @@ static void editRestaurant(sql::Connection* con, const AdminRestaurant& r) {
 
     double rating = r.rating;
     if (!ratingStr.empty() && (!parseDouble(ratingStr, rating) || rating < 0 || rating > 5)) {
-        UIManager::printError("Некорректный рейтинг!");
-        waitKey();
-        return;
+        throw InputValidationException("Некорректный рейтинг!");
     }
     if (!confirm("Сохранить изменения?")) return;
 
@@ -256,23 +281,23 @@ static void editRestaurant(sql::Connection* con, const AdminRestaurant& r) {
         ps->setDouble(4, rating);
         ps->setInt(5, r.id);
         ps->executeUpdate();
-        UIManager::printSuccess("Изменения сохранены.");
     }
     catch (sql::SQLException& e) {
-        UIManager::printError(string("Ошибка сохранения: ") + e.what());
+        throw StorageException(string("Ошибка сохранения: ") + e.what());
     }
+    recordAction("Ресторан", "Изменён ресторан \"" + r.name + "\" -> \"" + name + "\"");
+    UIManager::printSuccess("Изменения сохранены.");
     waitKey();
 }
 
 // Мягкое удаление: ресторан скрывается, его заказы в статусе 'Новый' отменяются
 static void deleteRestaurant(sql::Connection* con, const AdminRestaurant& r) {
     if (!r.active) {
-        UIManager::printError("Ресторан уже удален.");
-        waitKey();
-        return;
+        throw InputValidationException("Ресторан уже удален.");
     }
     if (!confirm("Удалить ресторан \"" + r.name + "\"? Его заказы в статусе 'Новый' будут отменены")) return;
 
+    int cancelled = 0;
     try {
         con->setAutoCommit(false);
 
@@ -284,17 +309,21 @@ static void deleteRestaurant(sql::Connection* con, const AdminRestaurant& r) {
         unique_ptr<sql::PreparedStatement> ps2(con->prepareStatement(
             "UPDATE orders SET status = 'Отменен' WHERE restaurant_id = ? AND status = 'Новый'"));
         ps2->setInt(1, r.id);
-        int cancelled = ps2->executeUpdate();
+        cancelled = ps2->executeUpdate();
 
         con->commit();
         con->setAutoCommit(true);
-        UIManager::printSuccess("Ресторан удален. Отменено заказов: " + to_string(cancelled));
     }
     catch (sql::SQLException& e) {
         con->rollback();
         con->setAutoCommit(true);
-        UIManager::printError(string("Ошибка удаления: ") + e.what());
+        throw StorageException(string("Ошибка удаления: ") + e.what());
     }
+    recordAction("Ресторан", "Удалён ресторан \"" + r.name + "\"");
+    if (cancelled > 0) {
+        recordAction("Заказ", "Отменено новых заказов (" + to_string(cancelled) + ") из-за удаления ресторана \"" + r.name + "\"");
+    }
+    UIManager::printSuccess("Ресторан удален. Отменено заказов: " + to_string(cancelled));
     waitKey();
 }
 
@@ -319,22 +348,21 @@ static void restaurantsMenu(sql::Connection* con) {
 
         string input = readLine("\nВаш выбор: ");
         if (input == "0") return;
-        if (input == "a" || input == "A") { addRestaurant(con); continue; }
 
-        int idx = parseIndex(input, n);
-        if (idx) { dishesMenu(con, list[idx - 1]); continue; }
+        runAction([&]() {
+            if (input == "a" || input == "A") { addRestaurant(con); return; }
 
-        char action = 0;
-        if (!splitCommand(input, action, n, idx)) {
-            UIManager::printError("Неверная команда!");
-            waitKey();
-        }
-        else if (action == 'e') editRestaurant(con, list[idx - 1]);
-        else if (action == 'd') deleteRestaurant(con, list[idx - 1]);
-        else {
-            UIManager::printError("Неверная команда!");
-            waitKey();
-        }
+            int idx = parseIndex(input, n);
+            if (idx) { dishesMenu(con, list[idx - 1]); return; }
+
+            char action = 0;
+            if (!splitCommand(input, action, n, idx)) {
+                throw InputValidationException("Неверная команда!");
+            }
+            if (action == 'e') editRestaurant(con, list[idx - 1]);
+            else if (action == 'd') deleteRestaurant(con, list[idx - 1]);
+            else throw InputValidationException("Неверная команда!");
+            });
     }
 }
 
@@ -358,8 +386,7 @@ static vector<AdminDish> loadDishes(sql::Connection* con, int restaurantId) {
         }
     }
     catch (sql::SQLException& e) {
-        UIManager::printError(string("Ошибка загрузки блюд: ") + e.what());
-        waitKey();
+        throw StorageException(string("Ошибка загрузки блюд: ") + e.what());
     }
     return list;
 }
@@ -386,9 +413,7 @@ static void addDish(sql::Connection* con, int restaurantId) {
     readInt("\nТип: ", typeChoice);
     if (typeChoice == 0) return;
     if (typeChoice < 1 || typeChoice > 3) {
-        UIManager::printError("Неверный тип!");
-        waitKey();
-        return;
+        throw InputValidationException("Неверный тип!");
     }
     string type = typeChoice == 1 ? "dish" : (typeChoice == 2 ? "cold_drink" : "hot_drink");
 
@@ -419,9 +444,7 @@ static void addDish(sql::Connection* con, int restaurantId) {
     }
 
     if (!ok || name.empty()) {
-        UIManager::printError("Проверьте введённые данные!");
-        waitKey();
-        return;
+        throw InputValidationException("Проверьте введённые данные!");
     }
 
     try {
@@ -442,20 +465,19 @@ static void addDish(sql::Connection* con, int restaurantId) {
         ps->setDouble(11, temperature);
         ps->setBoolean(12, hasIce != 0);
         ps->executeUpdate();
-        UIManager::printSuccess("Блюдо добавлено.");
     }
     catch (sql::SQLException& e) {
-        UIManager::printError(string("Не удалось добавить блюдо: ") + e.what());
+        throw StorageException(string("Не удалось добавить блюдо: ") + e.what());
     }
+    recordAction("Меню", "Добавлена позиция \"" + name + "\" (" + toStr(price, 2) + " BYN)");
+    UIManager::printSuccess("Блюдо добавлено.");
     waitKey();
 }
 
 static void changeDishPrice(sql::Connection* con, const AdminDish& d) {
     double price = -1;
     if (!readDouble("Новая цена для \"" + d.name + "\" (BYN): ", price) || price < 0) {
-        UIManager::printError("Некорректная цена!");
-        waitKey();
-        return;
+        throw InputValidationException("Некорректная цена!");
     }
     try {
         unique_ptr<sql::PreparedStatement> ps(con->prepareStatement(
@@ -463,23 +485,23 @@ static void changeDishPrice(sql::Connection* con, const AdminDish& d) {
         ps->setDouble(1, price);
         ps->setInt(2, d.id);
         ps->executeUpdate();
-        UIManager::printSuccess("Цена обновлена.");
     }
     catch (sql::SQLException& e) {
-        UIManager::printError(string("Ошибка обновления цены: ") + e.what());
+        throw StorageException(string("Ошибка обновления цены: ") + e.what());
     }
+    recordAction("Меню", "Изменена цена \"" + d.name + "\": " + toStr(d.price, 2) + " -> " + toStr(price, 2) + " BYN");
+    UIManager::printSuccess("Цена обновлена.");
     waitKey();
 }
 
 // Мягкое удаление: блюдо скрывается, его заказы в статусе 'Новый' отменяются
 static void deleteDish(sql::Connection* con, const AdminDish& d) {
     if (!d.active) {
-        UIManager::printError("Блюдо уже удалено.");
-        waitKey();
-        return;
+        throw InputValidationException("Блюдо уже удалено.");
     }
     if (!confirm("Удалить блюдо \"" + d.name + "\"? Его заказы в статусе 'Новый' будут отменены")) return;
 
+    int cancelled = 0;
     try {
         con->setAutoCommit(false);
 
@@ -492,17 +514,21 @@ static void deleteDish(sql::Connection* con, const AdminDish& d) {
             "UPDATE orders SET status = 'Отменен' WHERE status = 'Новый' "
             "AND order_id IN (SELECT order_id FROM order_items WHERE dish_id = ?)"));
         ps2->setInt(1, d.id);
-        int cancelled = ps2->executeUpdate();
+        cancelled = ps2->executeUpdate();
 
         con->commit();
         con->setAutoCommit(true);
-        UIManager::printSuccess("Блюдо удалено. Отменено заказов: " + to_string(cancelled));
     }
     catch (sql::SQLException& e) {
         con->rollback();
         con->setAutoCommit(true);
-        UIManager::printError(string("Ошибка удаления: ") + e.what());
+        throw StorageException(string("Ошибка удаления: ") + e.what());
     }
+    recordAction("Меню", "Удалена позиция \"" + d.name + "\"");
+    if (cancelled > 0) {
+        recordAction("Заказ", "Отменено новых заказов (" + to_string(cancelled) + ") из-за удаления блюда \"" + d.name + "\"");
+    }
+    UIManager::printSuccess("Блюдо удалено. Отменено заказов: " + to_string(cancelled));
     waitKey();
 }
 
@@ -526,20 +552,19 @@ static void dishesMenu(sql::Connection* con, const AdminRestaurant& r) {
 
         string input = readLine("\nВаш выбор: ");
         if (input == "0") return;
-        if (input == "a" || input == "A") { addDish(con, r.id); continue; }
 
-        char action = 0;
-        int idx = 0;
-        if (!splitCommand(input, action, n, idx)) {
-            UIManager::printError("Неверная команда!");
-            waitKey();
-        }
-        else if (action == 'p') changeDishPrice(con, dishes[idx - 1]);
-        else if (action == 'd') deleteDish(con, dishes[idx - 1]);
-        else {
-            UIManager::printError("Неверная команда!");
-            waitKey();
-        }
+        runAction([&]() {
+            if (input == "a" || input == "A") { addDish(con, r.id); return; }
+
+            char action = 0;
+            int idx = 0;
+            if (!splitCommand(input, action, n, idx)) {
+                throw InputValidationException("Неверная команда!");
+            }
+            if (action == 'p') changeDishPrice(con, dishes[idx - 1]);
+            else if (action == 'd') deleteDish(con, dishes[idx - 1]);
+            else throw InputValidationException("Неверная команда!");
+            });
     }
 }
 
@@ -577,8 +602,7 @@ static vector<AdminOrder> loadOrders(sql::Connection* con, const string& status,
         }
     }
     catch (sql::SQLException& e) {
-        UIManager::printError(string("Ошибка загрузки заказов: ") + e.what());
-        waitKey();
+        throw StorageException(string("Ошибка загрузки заказов: ") + e.what());
     }
     return list;
 }
@@ -602,8 +626,7 @@ static vector<OrderItemInfo> loadOrderItems(sql::Connection* con, int orderId) {
         }
     }
     catch (sql::SQLException& e) {
-        UIManager::printError(string("Ошибка загрузки состава: ") + e.what());
-        waitKey();
+        throw StorageException(string("Ошибка загрузки состава: ") + e.what());
     }
     return items;
 }
@@ -653,9 +676,7 @@ static void addDishToOrder(sql::Connection* con, int orderId, int restaurantId) 
     system("cls");
     UIManager::printMenuHeader("Добавление блюда в заказ");
     if (active.empty()) {
-        UIManager::printError("В ресторане нет активных блюд.");
-        waitKey();
-        return;
+        throw OrderException("В ресторане нет активных блюд.");
     }
     printDishList(active);
 
@@ -663,15 +684,11 @@ static void addDishToOrder(sql::Connection* con, int orderId, int restaurantId) 
     if (numInput == "0") return;
     int idx = parseIndex(numInput, (int)active.size());
     if (!idx) {
-        UIManager::printError("Неверный номер блюда!");
-        waitKey();
-        return;
+        throw InputValidationException("Неверный номер блюда!");
     }
     int qty = 0;
     if (!readInt("Количество: ", qty) || qty <= 0) {
-        UIManager::printError("Некорректное количество!");
-        waitKey();
-        return;
+        throw InputValidationException("Некорректное количество!");
     }
 
     try {
@@ -690,11 +707,11 @@ static void addDishToOrder(sql::Connection* con, int orderId, int restaurantId) 
             ins->executeUpdate();
         }
         recalcTotal(con, orderId);
-        UIManager::printSuccess("Блюдо добавлено, сумма пересчитана.");
     }
     catch (sql::SQLException& e) {
-        UIManager::printError(string("Ошибка добавления: ") + e.what());
+        throw StorageException(string("Ошибка добавления: ") + e.what());
     }
+    UIManager::printSuccess("Блюдо добавлено, сумма пересчитана.");
     waitKey();
 }
 
@@ -715,72 +732,67 @@ static void editOrderItems(sql::Connection* con, int orderId, int restaurantId) 
 
         string input = readLine("\nВаш выбор: ");
         if (input == "0") return;
-        if (input == "a" || input == "A") { addDishToOrder(con, orderId, restaurantId); continue; }
 
-        int idx = parseIndex(input, n);
-        if (!idx) {
-            UIManager::printError("Неверная команда!");
-            waitKey();
-            continue;
-        }
-        const OrderItemInfo item = items[idx - 1];
+        runAction([&]() {
+            if (input == "a" || input == "A") { addDishToOrder(con, orderId, restaurantId); return; }
 
-        int qty = -1;
-        if (!readInt("Новое количество (0 - удалить): ", qty) || qty < 0) {
-            UIManager::printError("Некорректное количество!");
-            waitKey();
-            continue;
-        }
-        if (qty == 0 && n == 1) {
-            UIManager::printError("В заказе должна остаться хотя бы одна позиция. Чтобы убрать заказ, отмените его.");
-            waitKey();
-            continue;
-        }
-
-        try {
-            if (qty == 0) {
-                unique_ptr<sql::PreparedStatement> ps(con->prepareStatement(
-                    "DELETE FROM order_items WHERE order_id = ? AND dish_id = ?"));
-                ps->setInt(1, orderId);
-                ps->setInt(2, item.dishId);
-                ps->executeUpdate();
+            int idx = parseIndex(input, n);
+            if (!idx) {
+                throw InputValidationException("Неверная команда!");
             }
-            else {
-                unique_ptr<sql::PreparedStatement> ps(con->prepareStatement(
-                    "UPDATE order_items SET quantity = ? WHERE order_id = ? AND dish_id = ?"));
-                ps->setInt(1, qty);
-                ps->setInt(2, orderId);
-                ps->setInt(3, item.dishId);
-                ps->executeUpdate();
+            const OrderItemInfo item = items[idx - 1];
+
+            int qty = -1;
+            if (!readInt("Новое количество (0 - удалить): ", qty) || qty < 0) {
+                throw InputValidationException("Некорректное количество!");
             }
-            recalcTotal(con, orderId);
+            if (qty == 0 && n == 1) {
+                throw OrderException("В заказе должна остаться хотя бы одна позиция. Чтобы убрать заказ, отмените его.");
+            }
+
+            try {
+                if (qty == 0) {
+                    unique_ptr<sql::PreparedStatement> ps(con->prepareStatement(
+                        "DELETE FROM order_items WHERE order_id = ? AND dish_id = ?"));
+                    ps->setInt(1, orderId);
+                    ps->setInt(2, item.dishId);
+                    ps->executeUpdate();
+                }
+                else {
+                    unique_ptr<sql::PreparedStatement> ps(con->prepareStatement(
+                        "UPDATE order_items SET quantity = ? WHERE order_id = ? AND dish_id = ?"));
+                    ps->setInt(1, qty);
+                    ps->setInt(2, orderId);
+                    ps->setInt(3, item.dishId);
+                    ps->executeUpdate();
+                }
+                recalcTotal(con, orderId);
+            }
+            catch (sql::SQLException& e) {
+                throw StorageException(string("Ошибка изменения состава: ") + e.what());
+            }
             UIManager::printSuccess("Состав обновлен, сумма пересчитана.");
-        }
-        catch (sql::SQLException& e) {
-            UIManager::printError(string("Ошибка изменения состава: ") + e.what());
-        }
-        waitKey();
+            waitKey();
+            });
     }
 }
 
 static void changeAddress(sql::Connection* con, int orderId) {
     string addr = readLine("Новый адрес доставки: ");
     if (addr.empty()) {
-        UIManager::printError("Адрес не может быть пустым!");
-        waitKey();
-        return;
+        throw InputValidationException("Адрес не может быть пустым!");
     }
     try {
         unique_ptr<sql::PreparedStatement> ps(con->prepareStatement(
             "UPDATE orders SET delivery_address = ? WHERE order_id = ? AND status = 'Новый'"));
         ps->setString(1, addr);
         ps->setInt(2, orderId);
-        if (ps->executeUpdate() == 0) UIManager::printError("Заказ уже не в статусе 'Новый'.");
-        else UIManager::printSuccess("Адрес изменен.");
+        if (ps->executeUpdate() == 0) throw OrderException("Заказ уже не в статусе 'Новый'.");
     }
     catch (sql::SQLException& e) {
-        UIManager::printError(string("Ошибка изменения адреса: ") + e.what());
+        throw StorageException(string("Ошибка изменения адреса: ") + e.what());
     }
+    UIManager::printSuccess("Адрес изменен.");
     waitKey();
 }
 
@@ -790,12 +802,13 @@ static void cancelOrder(sql::Connection* con, int orderId) {
         unique_ptr<sql::PreparedStatement> ps(con->prepareStatement(
             "UPDATE orders SET status = 'Отменен' WHERE order_id = ? AND status IN ('Новый', 'В доставке')"));
         ps->setInt(1, orderId);
-        if (ps->executeUpdate() == 0) UIManager::printError("Заказ нельзя отменить в текущем статусе.");
-        else UIManager::printSuccess("Заказ #" + to_string(orderId) + " отменен.");
+        if (ps->executeUpdate() == 0) throw OrderException("Заказ нельзя отменить в текущем статусе.");
     }
     catch (sql::SQLException& e) {
-        UIManager::printError(string("Ошибка отмены: ") + e.what());
+        throw StorageException(string("Ошибка отмены: ") + e.what());
     }
+    recordAction("Заказ", "Администратор отменил заказ #" + to_string(orderId) + " (статус: Отменен)");
+    UIManager::printSuccess("Заказ #" + to_string(orderId) + " отменен.");
     waitKey();
 }
 
@@ -803,9 +816,7 @@ static void orderDetails(sql::Connection* con, int orderId) {
     while (true) {
         vector<AdminOrder> found = loadOrders(con, "", orderId);
         if (found.empty()) {
-            UIManager::printError("Заказ не найден.");
-            waitKey();
-            return;
+            throw OrderException("Заказ не найден.");
         }
         const AdminOrder o = found[0];
         vector<OrderItemInfo> items = loadOrderItems(con, orderId);
@@ -833,13 +844,13 @@ static void orderDetails(sql::Connection* con, int orderId) {
 
         string input = readLine("\nВаш выбор: ");
         if (input == "0") return;
-        if (input == "1" && isNew) editOrderItems(con, o.id, o.restaurantId);
-        else if (input == "2" && isNew) changeAddress(con, o.id);
-        else if (input == "3" && canCancel) cancelOrder(con, o.id);
-        else {
-            UIManager::printError("Эта команда недоступна для статуса заказа.");
-            waitKey();
-        }
+
+        runAction([&]() {
+            if (input == "1" && isNew) editOrderItems(con, o.id, o.restaurantId);
+            else if (input == "2" && isNew) changeAddress(con, o.id);
+            else if (input == "3" && canCancel) cancelOrder(con, o.id);
+            else throw OrderException("Эта команда недоступна для статуса заказа.");
+            });
     }
 }
 
@@ -863,26 +874,25 @@ static void ordersMenu(sql::Connection* con) {
         string input = readLine("\nВаш выбор: ");
         if (input == "0") return;
 
-        if (input == "f" || input == "F") {
-            system("cls");
-            UIManager::printMenuHeader("Фильтр по статусу");
-            cout << "[0] Все заказы\n[1] Новый\n[2] В доставке\n[3] Доставлен\n[4] Отменен\n";
-            int choice = -1;
-            if (!readInt("\nВаш выбор: ", choice) || choice < 0 || choice > 4) {
-                UIManager::printError("Неверный выбор!");
-                waitKey();
-                continue;
+        runAction([&]() {
+            if (input == "f" || input == "F") {
+                system("cls");
+                UIManager::printMenuHeader("Фильтр по статусу");
+                cout << "[0] Все заказы\n[1] Новый\n[2] В доставке\n[3] Доставлен\n[4] Отменен\n";
+                int choice = -1;
+                if (!readInt("\nВаш выбор: ", choice) || choice < 0 || choice > 4) {
+                    throw InputValidationException("Неверный выбор!");
+                }
+                statusFilter = (choice == 0) ? "" : ORDER_STATUSES[choice - 1];
+                return;
             }
-            statusFilter = (choice == 0) ? "" : ORDER_STATUSES[choice - 1];
-            continue;
-        }
 
-        int idx = parseIndex(input, n);
-        if (idx) orderDetails(con, orders[idx - 1].id);
-        else {
-            UIManager::printError("Неверная команда!");
-            waitKey();
-        }
+            int idx = parseIndex(input, n);
+            if (!idx) {
+                throw InputValidationException("Неверная команда!");
+            }
+            orderDetails(con, orders[idx - 1].id);
+            });
     }
 }
 
@@ -909,8 +919,7 @@ static vector<AdminUser> loadUsers(sql::Connection* con, const string& surnameFi
         }
     }
     catch (sql::SQLException& e) {
-        UIManager::printError(string("Ошибка загрузки пользователей: ") + e.what());
-        waitKey();
+        throw StorageException(string("Ошибка загрузки пользователей: ") + e.what());
     }
     return list;
 }
@@ -952,36 +961,35 @@ static void addUser(sql::Connection* con) {
 
     if (login.empty() || password.empty() || surname.empty() || name.empty() || phone.empty()
         || roleChoice < 1 || roleChoice > 3) {
-        UIManager::printError("Заполните все поля и выберите роль!");
-        waitKey();
-        return;
+        throw InputValidationException("Заполните все поля и выберите роль!");
     }
     string role = roleChoice == 1 ? "Client" : (roleChoice == 2 ? "Courier" : "Admin");
+    string salt = generateSalt();
 
     try {
         unique_ptr<sql::PreparedStatement> ps(con->prepareStatement(
-            "INSERT INTO users (login, password_hash, user_rights, name, surname, phone, is_blocked, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, 0, CURDATE())"));
+            "INSERT INTO users (login, password_hash, password_salt, user_rights, name, surname, phone, is_blocked, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 0, CURDATE())"));
         ps->setString(1, login);
-        ps->setString(2, Hash(password));
-        ps->setString(3, role);
-        ps->setString(4, name);
-        ps->setString(5, surname);
-        ps->setString(6, phone);
+        ps->setString(2, Hash(password, salt));
+        ps->setString(3, salt);
+        ps->setString(4, role);
+        ps->setString(5, name);
+        ps->setString(6, surname);
+        ps->setString(7, phone);
         ps->executeUpdate();
-        UIManager::printSuccess("Пользователь добавлен.");
     }
     catch (sql::SQLException& e) {
-        UIManager::printError(string("Не удалось добавить пользователя (возможно, логин или телефон уже заняты): ") + e.what());
+        throw StorageException(string("Не удалось добавить пользователя (возможно, логин или телефон уже заняты): ") + e.what());
     }
+    recordAction("Пользователь", "Создан пользователь " + surname + " " + name + " (" + roleRus(role) + ", логин: " + login + ")");
+    UIManager::printSuccess("Пользователь добавлен.");
     waitKey();
 }
 
 static void toggleBlock(sql::Connection* con, const AdminUser& u) {
     if (u.role == "Admin") {
-        UIManager::printError("Администраторов нельзя блокировать.");
-        waitKey();
-        return;
+        throw InputValidationException("Администраторов нельзя блокировать.");
     }
     bool newState = !u.blocked;
     if (!confirm(string(newState ? "Заблокировать" : "Разблокировать") + " пользователя "
@@ -992,19 +1000,18 @@ static void toggleBlock(sql::Connection* con, const AdminUser& u) {
         ps->setBoolean(1, newState);
         ps->setInt(2, u.id);
         ps->executeUpdate();
-        UIManager::printSuccess(newState ? "Пользователь заблокирован." : "Пользователь разблокирован.");
     }
     catch (sql::SQLException& e) {
-        UIManager::printError(string("Ошибка блокировки: ") + e.what());
+        throw StorageException(string("Ошибка блокировки: ") + e.what());
     }
+    recordAction("Пользователь", string(newState ? "Заблокирован" : "Разблокирован") + " пользователь " + u.surname + " " + u.name + " (ID #" + to_string(u.id) + ")");
+    UIManager::printSuccess(newState ? "Пользователь заблокирован." : "Пользователь разблокирован.");
     waitKey();
 }
 
 static void changeRole(sql::Connection* con, const AdminUser& u) {
     if (u.role == "Admin") {
-        UIManager::printError("Роль администратора менять нельзя.");
-        waitKey();
-        return;
+        throw InputValidationException("Роль администратора менять нельзя.");
     }
     system("cls");
     UIManager::printMenuHeader("Смена роли: " + u.surname + " " + u.name);
@@ -1016,43 +1023,36 @@ static void changeRole(sql::Connection* con, const AdminUser& u) {
     if (choice == 0) return;
     string newRole = choice == 1 ? "Client" : (choice == 2 ? "Courier" : (choice == 3 ? "Admin" : ""));
     if (newRole.empty() || newRole == u.role) {
-        UIManager::printError("Неверный выбор роли!");
-        waitKey();
-        return;
+        throw InputValidationException("Неверный выбор роли!");
     }
     try {
         if (u.role == "Courier" && hasDeliveringOrders(con, u.id)) {
-            UIManager::printError("Нельзя сменить роль: у курьера есть заказ в статусе 'В доставке'.");
-            waitKey();
-            return;
+            throw OrderException("Нельзя сменить роль: у курьера есть заказ в статусе 'В доставке'.");
         }
         unique_ptr<sql::PreparedStatement> ps(con->prepareStatement(
             "UPDATE users SET user_rights = ? WHERE id = ?"));
         ps->setString(1, newRole);
         ps->setInt(2, u.id);
         ps->executeUpdate();
-        UIManager::printSuccess("Роль изменена на: " + roleRus(newRole));
     }
     catch (sql::SQLException& e) {
-        UIManager::printError(string("Ошибка смены роли: ") + e.what());
+        throw StorageException(string("Ошибка смены роли: ") + e.what());
     }
+    recordAction("Пользователь", "Изменена роль пользователя " + u.surname + " " + u.name + ": " + roleRus(u.role) + " -> " + roleRus(newRole));
+    UIManager::printSuccess("Роль изменена на: " + roleRus(newRole));
     waitKey();
 }
 
 // Удаление пользователя вместе с его заказами (как клиента)
 static void deleteUser(sql::Connection* con, const AdminUser& u) {
     if (u.role == "Admin") {
-        UIManager::printError("Администраторов нельзя удалять.");
-        waitKey();
-        return;
+        throw InputValidationException("Администраторов нельзя удалять.");
     }
     if (!confirm("Удалить пользователя " + u.surname + " " + u.name + " и все его заказы?")) return;
 
     try {
         if (u.role == "Courier" && hasDeliveringOrders(con, u.id)) {
-            UIManager::printError("Нельзя удалить курьера, у которого есть заказ в статусе 'В доставке'.");
-            waitKey();
-            return;
+            throw OrderException("Нельзя удалить курьера, у которого есть заказ в статусе 'В доставке'.");
         }
 
         con->setAutoCommit(false);
@@ -1080,13 +1080,14 @@ static void deleteUser(sql::Connection* con, const AdminUser& u) {
 
         con->commit();
         con->setAutoCommit(true);
-        UIManager::printSuccess("Пользователь и его заказы удалены.");
     }
     catch (sql::SQLException& e) {
         con->rollback();
         con->setAutoCommit(true);
-        UIManager::printError(string("Ошибка удаления: ") + e.what());
+        throw StorageException(string("Ошибка удаления: ") + e.what());
     }
+    recordAction("Пользователь", "Удалён пользователь " + u.surname + " " + u.name + " (ID #" + to_string(u.id) + ")");
+    UIManager::printSuccess("Пользователь и его заказы удалены.");
     waitKey();
 }
 
@@ -1114,22 +1115,21 @@ static void usersMenu(sql::Connection* con) {
 
         string input = readLine("\nВаш выбор: ");
         if (input == "0") return;
-        if (input == "a" || input == "A") { addUser(con); continue; }
-        if (input == "s" || input == "S") { surnameFilter = readLine("Фамилия: "); continue; }
 
-        char action = 0;
-        int idx = 0;
-        if (!splitCommand(input, action, n, idx)) {
-            UIManager::printError("Неверная команда!");
-            waitKey();
-        }
-        else if (action == 'b') toggleBlock(con, users[idx - 1]);
-        else if (action == 'r') changeRole(con, users[idx - 1]);
-        else if (action == 'd') deleteUser(con, users[idx - 1]);
-        else {
-            UIManager::printError("Неверная команда!");
-            waitKey();
-        }
+        runAction([&]() {
+            if (input == "a" || input == "A") { addUser(con); return; }
+            if (input == "s" || input == "S") { surnameFilter = readLine("Фамилия: "); return; }
+
+            char action = 0;
+            int idx = 0;
+            if (!splitCommand(input, action, n, idx)) {
+                throw InputValidationException("Неверная команда!");
+            }
+            if (action == 'b') toggleBlock(con, users[idx - 1]);
+            else if (action == 'r') changeRole(con, users[idx - 1]);
+            else if (action == 'd') deleteUser(con, users[idx - 1]);
+            else throw InputValidationException("Неверная команда!");
+            });
     }
 }
 
@@ -1138,22 +1138,19 @@ static void changePassword(sql::Connection* con, int adminId) {
     system("cls");
     UIManager::printMenuHeader("Смена пароля");
     try {
-        unique_ptr<sql::PreparedStatement> ps(con->prepareStatement("SELECT password_hash FROM users WHERE id = ?"));
+        unique_ptr<sql::PreparedStatement> ps(con->prepareStatement("SELECT password_hash, password_salt FROM users WHERE id = ?"));
         ps->setInt(1, adminId);
         unique_ptr<sql::ResultSet> res(ps->executeQuery());
         if (!res->next()) {
-            UIManager::printError("Пользователь не найден.");
-            waitKey();
-            return;
+            throw StorageException("Пользователь не найден.");
         }
-        string storedHash = res->getString("password_hash");
+        string storedHash = res->getString("password_hash").c_str();
+        string storedSalt = res->getString("password_salt").c_str();
 
         cout << "Текущий пароль: ";
         string current = getPasswordWindows();
-        if (Hash(current) != storedHash) {
-            UIManager::printError("Неверный текущий пароль!");
-            waitKey();
-            return;
+        if (Hash(current, storedSalt) != storedHash) {
+            throw InputValidationException("Неверный текущий пароль!");
         }
 
         cout << "\nНовый пароль: ";
@@ -1162,31 +1159,79 @@ static void changePassword(sql::Connection* con, int adminId) {
         string p2 = getPasswordWindows();
 
         if (p1.empty()) {
-            UIManager::printError("Пароль не может быть пустым!");
-            waitKey();
-            return;
+            throw InputValidationException("Пароль не может быть пустым!");
         }
         if (p1 != p2) {
-            UIManager::printError("Пароли не совпадают!");
-            waitKey();
-            return;
+            throw InputValidationException("Пароли не совпадают!");
         }
         if (p1 == current) {
-            UIManager::printError("Новый пароль совпадает со старым!");
-            waitKey();
-            return;
+            throw InputValidationException("Новый пароль совпадает со старым!");
         }
 
-        unique_ptr<sql::PreparedStatement> up(con->prepareStatement("UPDATE users SET password_hash = ? WHERE id = ?"));
-        up->setString(1, Hash(p1));
-        up->setInt(2, adminId);
+        string newSalt = generateSalt();
+        unique_ptr<sql::PreparedStatement> up(con->prepareStatement("UPDATE users SET password_hash = ?, password_salt = ? WHERE id = ?"));
+        up->setString(1, Hash(p1, newSalt));
+        up->setString(2, newSalt);
+        up->setInt(3, adminId);
         up->executeUpdate();
-        UIManager::printSuccess("Пароль изменен.");
     }
     catch (sql::SQLException& e) {
-        UIManager::printError(string("Ошибка смены пароля: ") + e.what());
+        throw StorageException(string("Ошибка смены пароля: ") + e.what());
     }
+    recordAction("Пользователь", "Администратор ID #" + to_string(adminId) + " сменил пароль");
+    UIManager::printSuccess("Пароль изменен.");
     waitKey();
+}
+
+// Просмотр буфера истории действий: читает весь файл action_history.txt в HistoryBuffer<HistoryRecord>
+static void historyBufferMenu() {
+    while (true) {
+        bool corrupted = false;
+        HistoryBuffer<HistoryRecord> history = loadHistoryFromFile(corrupted);
+        getActionHistory() = history;
+
+        system("cls");
+        UIManager::printMenuHeader("История действий (динамический буфер)");
+        cout << "Записей: " << history.size() << " | Вместимость: " << history.capacity() << "\n";
+
+        if (corrupted) {
+            UIManager::printError("Обнаружены повреждённые строки или ошибка чтения файла истории. Рекомендуется очистить буфер.");
+        }
+        cout << "\n";
+
+        if (history.empty()) {
+            cout << "Записей в истории пока нет.\n\n";
+        }
+        else {
+            vector<int> w = { 5, 19, 14, 72 };
+            printSeparator(w);
+            printRow(w, { "No", "Время", "Раздел", "Событие" });
+            printSeparator(w);
+            for (size_t i = 0; i < history.size(); ++i) {
+                const HistoryRecord& rec = history[i];
+                printRow(w, { "[" + to_string(i + 1) + "]", rec.timestamp, rec.category, rec.description });
+            }
+            printSeparator(w);
+            cout << "\n";
+        }
+
+        cout << "[c] - Очистить буфер и файл истории\n";
+        cout << "[0] - Назад\n";
+
+        string input = readLine("\nВаш выбор: ");
+        if (input == "0") return;
+        if (input == "c" || input == "C") {
+            if (confirm("Очистить историю действий?")) {
+                getActionHistory().clear();
+                clearHistoryFile();
+                UIManager::printSuccess("История очищена.");
+                waitKey();
+            }
+        }
+        else {
+            runAction([&]() { throw InputValidationException("Неверная команда!"); });
+        }
+    }
 }
 
 // ====================== ГЛАВНОЕ МЕНЮ АДМИНИСТРАТОРА ======================
@@ -1206,17 +1251,19 @@ void menuAdmin(int adminId) {
         UIManager::printMenuItem(2, "Заказы");
         UIManager::printMenuItem(3, "Пользователи");
         UIManager::printMenuItem(4, "Сменить пароль");
+        UIManager::printMenuItem(5, "История действий");
         UIManager::printMenuItem(0, "Выход");
 
         string input = readLine("\nВаш выбор: ");
         if (input == "0") return;
-        else if (input == "1") restaurantsMenu(con.get());
-        else if (input == "2") ordersMenu(con.get());
-        else if (input == "3") usersMenu(con.get());
-        else if (input == "4") changePassword(con.get(), adminId);
-        else {
-            UIManager::printError("Неверный выбор!");
-            waitKey();
-        }
+
+        runAction([&]() {
+            if (input == "1") restaurantsMenu(con.get());
+            else if (input == "2") ordersMenu(con.get());
+            else if (input == "3") usersMenu(con.get());
+            else if (input == "4") changePassword(con.get(), adminId);
+            else if (input == "5") historyBufferMenu();
+            else throw InputValidationException("Неверный выбор!");
+            });
     }
 }

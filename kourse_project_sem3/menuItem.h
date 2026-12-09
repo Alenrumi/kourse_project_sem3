@@ -1,6 +1,7 @@
 #pragma once
 #include <string>
 #include <memory>
+#include <ostream>
 #include <mysql/jdbc.h>
 
 using namespace std;
@@ -40,8 +41,11 @@ private:
     double weight;
     bool isVegetarian;
 
-public:
+    // Конструктор закрыт: блюдо создает только фабрика
     Dish(int id, int restId, string n, double p, string desc, int cal, string ing, double w, bool veg);
+    friend class MenuItemFactory;
+
+public:
     void displayFullInfo() const override;
 
     double getWeightOrVolume() const override { return weight; }
@@ -65,8 +69,11 @@ class ColdBeverage : public Drink {
 private:
     bool hasIce;
 
-public:
+    // Конструктор закрыт: напиток создает только фабрика
     ColdBeverage(int id, int restId, string n, double p, string desc, int cal, double vol, bool ice);
+    friend class MenuItemFactory;
+
+public:
     void displayFullInfo() const override;
     string getItemTypeRus() const override { return "Холодн. напиток"; }
 };
@@ -76,14 +83,24 @@ class HotBeverage : public Drink {
 private:
     double temperature;
 
-public:
+    // Конструктор закрыт: напиток создает только фабрика
     HotBeverage(int id, int restId, string n, double p, string desc, int cal, double vol, double temp);
+    friend class MenuItemFactory;
+
+public:
     void displayFullInfo() const override;
     string getItemTypeRus() const override { return "Горячий напиток"; }
 };
 
 // ПАТТЕРН ФАБРИКА (Factory Method)
+// Дружественный класс: единственный, кто может создавать блюда и напитки
 class MenuItemFactory {
 public:
     static unique_ptr<MenuItem> createFromResultSet(sql::ResultSet* res);
 };
+
+// Вывод блюда в поток: строка "Название — цена BYN"
+ostream& operator<<(ostream& os, const MenuItem& item);
+
+// Сравнение блюд по цене: дешевле — меньше
+bool operator<(const MenuItem& a, const MenuItem& b);

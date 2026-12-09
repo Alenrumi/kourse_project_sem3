@@ -176,9 +176,11 @@
     <ClInclude Include="authorization.h" />
     <ClInclude Include="bd.h" />
     <ClInclude Include="exceptions.h" />
+    <ClInclude Include="historyBuffer.h" />
     <ClInclude Include="menuItem.h" />
     <ClInclude Include="order.h" />
     <ClInclude Include="restaurant.h" />
+    <ClInclude Include="sorting.h" />
     <ClInclude Include="ui.h" />
     <ClInclude Include="user.h" />
   </ItemGroup>

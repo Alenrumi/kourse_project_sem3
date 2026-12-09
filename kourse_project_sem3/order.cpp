@@ -1,4 +1,6 @@
 #include "order.h"
+#include <memory>
+#include "exceptions.h"
 #include <iostream>
 
 // --- Реализация OrderItem ---
@@ -15,8 +17,28 @@ int OrderItem::getQuantity() const {
 
 
 // --- Реализация Order ---
+int Order::nextOrderId = 1;
+
+int Order::takeNextOrderId() {
+    return nextOrderId++;
+}
+
+void Order::initIdCounter(sql::Connection* con) {
+    try {
+        con->setSchema("logins");
+        unique_ptr<sql::Statement> st(con->createStatement());
+        unique_ptr<sql::ResultSet> res(st->executeQuery("SELECT COALESCE(MAX(order_id), 0) FROM orders"));
+        if (res->next()) {
+            nextOrderId = res->getInt(1) + 1;
+        }
+    }
+    catch (sql::SQLException& e) {
+        throw StorageException(string("Ошибка чтения номеров заказов: ") + e.what());
+    }
+}
+
 Order::Order(int clientId, int restaurantId, string deliveryAddress, double totalPrice, const map<int, int>& cart, string comment)
-    : orderId(-1), clientId(clientId), restaurantId(restaurantId),
+    : orderId(takeNextOrderId()), clientId(clientId), restaurantId(restaurantId),
     status("Новый"), deliveryAddress(deliveryAddress), totalPrice(totalPrice), comment(comment) {
 
     // Превращаем нашу std::map<dish_id, quantity> в вектор объектов OrderItem
@@ -29,29 +51,20 @@ bool Order::saveToDatabase(sql::Connection* con) {
     try {
         con->setSchema("logins");
 
-        // 1. Сохраняем шапку заказа в таблицу orders
+        // 1. Сохраняем шапку заказа; номер уже выдан счетчиком
         unique_ptr<sql::PreparedStatement> pstmtOrder(
-            con->prepareStatement("INSERT INTO orders (client_id, restaurant_id, status, delivery_address, total_price, comment) VALUES (?, ?, ?, ?, ?, ?)")
+            con->prepareStatement("INSERT INTO orders (order_id, client_id, restaurant_id, status, delivery_address, total_price, comment) VALUES (?, ?, ?, ?, ?, ?, ?)")
         );
-        pstmtOrder->setInt(1, clientId);
-        pstmtOrder->setInt(2, restaurantId);
-        pstmtOrder->setString(3, status);
-        pstmtOrder->setString(4, deliveryAddress);
-        pstmtOrder->setDouble(5, totalPrice);
-        pstmtOrder->setString(6, comment);
+        pstmtOrder->setInt(1, orderId);
+        pstmtOrder->setInt(2, clientId);
+        pstmtOrder->setInt(3, restaurantId);
+        pstmtOrder->setString(4, status);
+        pstmtOrder->setString(5, deliveryAddress);
+        pstmtOrder->setDouble(6, totalPrice);
+        pstmtOrder->setString(7, comment);
         pstmtOrder->executeUpdate();
 
-        // 2. Получаем сгенерированный базой данных order_id для только что созданного заказа
-        unique_ptr<sql::Statement> stmtId(con->createStatement());
-        unique_ptr<sql::ResultSet> resId(stmtId->executeQuery("SELECT LAST_INSERT_ID()"));
-        if (resId->next()) {
-            orderId = resId->getInt(1);
-        }
-        else {
-            return false;
-        }
-
-        // 3. Сохраняем каждую позицию из корзины в таблицу order_items
+        // 2. Сохраняем каждую позицию из корзины в таблицу order_items
         for (const auto& item : items) {
             unique_ptr<sql::PreparedStatement> pstmtItem(
                 con->prepareStatement("INSERT INTO order_items (order_id, dish_id, quantity) VALUES (?, ?, ?)")
@@ -65,7 +78,7 @@ bool Order::saveToDatabase(sql::Connection* con) {
         return true;
     }
     catch (sql::SQLException& e) {
-        std::cerr << "Ошибка при сохранении заказа в БД: " << e.what() << std::endl;
-        return false;
+        // Ошибку показывает меню клиента, а не общее «не удалось сохранить»
+        throw StorageException(string("Ошибка при сохранении заказа: ") + e.what());
     }
 }

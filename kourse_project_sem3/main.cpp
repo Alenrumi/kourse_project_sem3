@@ -8,6 +8,8 @@
 #include <vector>
 #include <algorithm>
 #include <cctype>
+#include <sstream>
+#include <iomanip>
 #include "menuItem.h"
 #include "user.h"
 #include "authorization.h"
@@ -15,7 +17,10 @@
 #include "bd.h"
 #include "admin.h"
 #include "ui.h"
-#include "order.h" 
+#include "order.h"
+#include "exceptions.h"
+#include "sorting.h"
+#include "historyBuffer.h"
 
 using namespace UI;
 
@@ -53,31 +58,243 @@ void showCourierOrderDetails(sql::Connection* con, int orderId);
 void handleWaitingOrders(sql::Connection* con, int courierId);
 void handleCourierHistory(sql::Connection* con, int courierId);
 
+// ====================== ВВОД И ОШИБКИ ======================
+
+// Разбор целого числа из строки меню: при неверном вводе бросает InputValidationException
+static int parseNumber(const string& text, const string& error = "Неверная команда!") {
+	size_t pos = 0;
+	int value = 0;
+	try {
+		value = stoi(text, &pos);
+	}
+	catch (const std::exception&) {
+		throw InputValidationException(error);
+	}
+	if (pos != text.size()) {
+		throw InputValidationException(error);
+	}
+	return value;
+}
+
+// Показ ошибки меню: заголовок зависит от типа исключения, затем пауза
+static void reportError(const std::exception& e) {
+	string title = "Ошибка: ";
+	if (dynamic_cast<const StorageException*>(&e)) title = "Ошибка данных: ";
+	else if (dynamic_cast<const InputValidationException*>(&e)) title = "Ошибка ввода: ";
+	else if (dynamic_cast<const OrderException*>(&e)) title = "Ошибка заказа: ";
+	else if (dynamic_cast<const AccessDeniedException*>(&e)) title = "Доступ запрещен: ";
+	UIManager::printError(title + e.what());
+	system("pause");
+}
+
+// Ошибка самой базы данных, которая не была переведена в StorageException
+static void reportError(const sql::SQLException& e) {
+	UIManager::printError(string("Ошибка базы данных: ") + e.what());
+	system("pause");
+}
+
+// Смена пароля: сначала проверяем старый, затем новый вводим дважды
+static void changePassword(sql::Connection* con, int userId) {
+	system("cls");
+	UIManager::printMenuHeader("Смена пароля");
+
+	string storedHash;
+	string storedSalt;
+	try {
+		unique_ptr<sql::PreparedStatement> ps(con->prepareStatement("SELECT password_hash, password_salt FROM users WHERE id = ?"));
+		ps->setInt(1, userId);
+		unique_ptr<sql::ResultSet> res(ps->executeQuery());
+		if (!res->next()) {
+			throw StorageException("Пользователь не найден.");
+		}
+		storedHash = res->getString("password_hash").c_str();
+		storedSalt = res->getString("password_salt").c_str();
+	}
+	catch (sql::SQLException& e) {
+		throw StorageException(string("Ошибка загрузки пароля: ") + e.what());
+	}
+
+	cout << "Текущий пароль: ";
+	string current = getPasswordWindows();
+	if (Hash(current, storedSalt) != storedHash) {
+		throw InputValidationException("Неверный текущий пароль!");
+	}
+
+	cout << "\nНовый пароль: ";
+	string p1 = getPasswordWindows();
+	cout << "\nПовторите новый пароль: ";
+	string p2 = getPasswordWindows();
+
+	if (p1.empty()) {
+		throw InputValidationException("Пароль не может быть пустым!");
+	}
+	if (p1 != p2) {
+		throw InputValidationException("Пароли не совпадают!");
+	}
+	if (p1 == current) {
+		throw InputValidationException("Новый пароль совпадает со старым!");
+	}
+
+	string newSalt = generateSalt();
+	try {
+		unique_ptr<sql::PreparedStatement> up(con->prepareStatement("UPDATE users SET password_hash = ?, password_salt = ? WHERE id = ?"));
+		up->setString(1, Hash(p1, newSalt));
+		up->setString(2, newSalt);
+		up->setInt(3, userId);
+		up->executeUpdate();
+	}
+	catch (sql::SQLException& e) {
+		throw StorageException(string("Ошибка смены пароля: ") + e.what());
+	}
+	recordAction("Пользователь", "Пользователь ID #" + to_string(userId) + " сменил пароль");
+	UIManager::printSuccess("Пароль изменен.");
+	system("pause");
+}
+
+// Профиль клиента: ФИ, телефон и пароль
+static void profileMenu(sql::Connection* con, int userId) {
+	while (true) {
+		string name, surname, phone, createdAt;
+		try {
+			unique_ptr<sql::PreparedStatement> ps(con->prepareStatement(
+				"SELECT name, surname, phone, created_at FROM users WHERE id = ?"));
+			ps->setInt(1, userId);
+			unique_ptr<sql::ResultSet> res(ps->executeQuery());
+			if (res->next()) {
+				name = res->getString("name");
+				surname = res->getString("surname");
+				phone = res->getString("phone");
+				createdAt = res->getString("created_at");
+			}
+		}
+		catch (sql::SQLException& e) {
+			throw StorageException(string("Ошибка загрузки профиля: ") + e.what());
+		}
+
+		system("cls");
+		UIManager::printMenuHeader("Профиль");
+		cout << "ФИ:                " << surname << " " << name << "\n";
+		cout << "Телефон:           " << phone << "\n";
+		cout << "Дата регистрации:  " << createdAt.substr(0, 10) << "\n";
+
+		cout << "\n=== КОМАНДЫ ===\n";
+		cout << "[1] - Изменить ФИ\n";
+		cout << "[2] - Изменить телефон\n";
+		cout << "[3] - Сменить пароль\n";
+		cout << "[0] - Назад\n";
+
+		string input = readLineRaw("\nВаш выбор: ");
+		if (input == "0") {
+			return;
+		}
+
+		try {
+			if (input == "1") {
+				string newName = readLineRaw("Новое имя: ");
+				string newSurname = readLineRaw("Новая фамилия: ");
+				if (!isValidPersonName(newName) || !isValidPersonName(newSurname)) {
+					throw InputValidationException("Имя и фамилия могут содержать только буквы и пробелы!");
+				}
+				try {
+					unique_ptr<sql::PreparedStatement> up(con->prepareStatement(
+						"UPDATE users SET name = ?, surname = ? WHERE id = ?"));
+					up->setString(1, newName);
+					up->setString(2, newSurname);
+					up->setInt(3, userId);
+					up->executeUpdate();
+				}
+				catch (sql::SQLException& e) {
+					throw StorageException(string("Ошибка сохранения: ") + e.what());
+				}
+				recordAction("Пользователь", "Клиент ID #" + to_string(userId) + " изменил ФИ на " + newSurname + " " + newName);
+				UIManager::printSuccess("Имя и фамилия изменены.");
+				system("pause");
+			}
+			else if (input == "2") {
+				string newPhone = readLineRaw("Новый телефон (+375 и 9 цифр): ");
+				if (!isValidPhone(newPhone)) {
+					throw InputValidationException("Телефон должен быть в формате +375 и 9 цифр!");
+				}
+				try {
+					unique_ptr<sql::PreparedStatement> chk(con->prepareStatement(
+						"SELECT COUNT(*) FROM users WHERE phone = ? AND id <> ?"));
+					chk->setString(1, newPhone);
+					chk->setInt(2, userId);
+					unique_ptr<sql::ResultSet> res(chk->executeQuery());
+					if (res->next() && res->getInt(1) > 0) {
+						throw InputValidationException("Этот телефон уже используется другим пользователем!");
+					}
+					unique_ptr<sql::PreparedStatement> up(con->prepareStatement(
+						"UPDATE users SET phone = ? WHERE id = ?"));
+					up->setString(1, newPhone);
+					up->setInt(2, userId);
+					up->executeUpdate();
+				}
+				catch (sql::SQLException& e) {
+					throw StorageException(string("Ошибка сохранения: ") + e.what());
+				}
+				recordAction("Пользователь", "Клиент ID #" + to_string(userId) + " изменил телефон на " + newPhone);
+				UIManager::printSuccess("Телефон изменен.");
+				system("pause");
+			}
+			else if (input == "3") {
+				changePassword(con, userId);
+			}
+			else {
+				throw InputValidationException("Неверная команда!");
+			}
+		}
+		catch (sql::SQLException& e) { reportError(e); }
+		catch (const std::exception& e) { reportError(e); }
+	}
+}
+
 int main() {
 	SetConsoleCP(65001);
 	SetConsoleOutputCP(65001);
 	User user(1);
-	while (1) {
+	bool loggedIn = false;
+	while (!loggedIn) {
+		system("cls");
 		cout << "ДОБРО ПОЖАЛОВАТЬ В СИСТЕМУ АВТОРИЗАЦИИ!\n";
 		cout << "1. Войти в систему\n";
 		cout << "2. Регистрация в системе\n";
-		int choice;
-		cin >> choice;
-		if (choice == 1) {
-			for (int i = 0; i < 3; ++i) {
-				user = authorization(connectToDatabase().get());
-				if (user.getId() != -1) break;
+		try {
+			int choice = parseNumber(readLineRaw(""), "Неверный выбор!");
+			if (choice == 1) {
+				// Три попытки ввода логина и пароля
+				for (int attempt = 1; attempt <= 3 && !loggedIn; ++attempt) {
+					try {
+						user = authorization(connectToDatabase().get());
+						loggedIn = true;
+					}
+					catch (const AccessDeniedException& e) { reportError(e); break; }
+					catch (const InputValidationException& e) { reportError(e); }
+					catch (const std::exception& e) { reportError(e); break; }
+				}
+				if (!loggedIn) {
+					cout << "У вас не получилось войти в систему, досвидания!!";
+					return 0;
+				}
 			}
-			if (user.getId() == -1) {
-				cout << "У вас не получилось войти в систему, досвидания!!";
-				return 0;
+			else if (choice == 2) {
+				registerUser(connectToDatabase().get());
 			}
-			else break;
+			else {
+				throw InputValidationException("Неверный выбор!");
+			}
 		}
-		else {
-			registerUser(connectToDatabase().get());
-		}
+		catch (sql::SQLException& e) { reportError(e); }
+		catch (const std::exception& e) { reportError(e); }
 	}
+
+	// Счетчик номеров заказов стартует после уже существующих заказов
+	try {
+		Order::initIdCounter(connectToDatabase().get());
+	}
+	catch (sql::SQLException& e) { reportError(e); }
+	catch (const std::exception& e) { reportError(e); }
+
 	string rights = user.getRights();
 	if (rights == "Admin") menuAdmin(user.getId());
 	else if (rights == "Client") menuClient(user);
@@ -85,33 +302,39 @@ int main() {
 	return 0;
 }
 
+// ====================== ОЦЕНКА ЗАКАЗОВ ======================
+
+// Доставленные, но ещё не оценённые заказы клиента
+static vector<OrderBrief> loadRatableOrders(sql::Connection* con, int clientId) {
+	vector<OrderBrief> orders;
+	try {
+		unique_ptr<sql::PreparedStatement> pstmt(con->prepareStatement(
+			"SELECT o.order_id, o.restaurant_id, r.name AS rest_name, o.total_price, o.created_at "
+			"FROM orders o JOIN restaurants r ON o.restaurant_id = r.restaurant_id "
+			"WHERE o.client_id = ? AND o.status = 'Доставлен' AND o.is_rated = 0 AND r.is_active = 1 "
+			"ORDER BY o.created_at DESC"));
+		pstmt->setInt(1, clientId);
+		unique_ptr<sql::ResultSet> res(pstmt->executeQuery());
+		while (res->next()) {
+			OrderBrief ob;
+			ob.orderId = res->getInt("order_id");
+			ob.restaurantId = res->getInt("restaurant_id");
+			ob.restaurantName = res->getString("rest_name");
+			ob.totalPrice = res->getDouble("total_price");
+			ob.createdAt = res->getString("created_at");
+			orders.push_back(ob);
+		}
+	}
+	catch (sql::SQLException& e) {
+		throw StorageException(string("Ошибка загрузки заказов: ") + e.what());
+	}
+	return orders;
+}
+
 // Оценка доставленных заказов: клиент выбирает неоценённый заказ и ставит от 1 до 5 звёзд
 void rateOrders(sql::Connection* con, int clientId) {
 	while (true) {
-		vector<OrderBrief> orders;
-		try {
-			unique_ptr<sql::PreparedStatement> pstmt(con->prepareStatement(
-				"SELECT o.order_id, o.restaurant_id, r.name AS rest_name, o.total_price, o.created_at "
-				"FROM orders o JOIN restaurants r ON o.restaurant_id = r.restaurant_id "
-				"WHERE o.client_id = ? AND o.status = 'Доставлен' AND o.is_rated = 0 AND r.is_active = 1 "
-				"ORDER BY o.created_at DESC"));
-			pstmt->setInt(1, clientId);
-			unique_ptr<sql::ResultSet> res(pstmt->executeQuery());
-			while (res->next()) {
-				OrderBrief ob;
-				ob.orderId = res->getInt("order_id");
-				ob.restaurantId = res->getInt("restaurant_id");
-				ob.restaurantName = res->getString("rest_name");
-				ob.totalPrice = res->getDouble("total_price");
-				ob.createdAt = res->getString("created_at");
-				orders.push_back(ob);
-			}
-		}
-		catch (sql::SQLException& e) {
-			UIManager::printError(string("Ошибка загрузки заказов: ") + e.what());
-			system("pause");
-			return;
-		}
+		vector<OrderBrief> orders = loadRatableOrders(con, clientId);
 
 		system("cls");
 		UIManager::printMenuHeader("Оценка заказов");
@@ -142,262 +365,76 @@ void rateOrders(sql::Connection* con, int clientId) {
 		cout << "\n=== КОМАНДЫ ===\n";
 		cout << "[1-" << orders.size() << "] - Оценить заказ\n";
 		cout << "[0] - Назад\n";
-		cout << "\nВаш выбор: ";
 
-		string input;
-		cin >> input;
+		string input = readLineRaw("\nВаш выбор: ");
 		if (input == "0") return;
 
-		int idx = 0;
-		try { idx = stoi(input); }
-		catch (...) { idx = 0; }
-		if (idx < 1 || idx >(int)orders.size()) {
-			UIManager::printError("Неверный номер заказа!");
-			system("pause");
-			continue;
-		}
-		const OrderBrief target = orders[idx - 1];
-
-		cout << "Оценка ресторану от 1 до 5 звёзд: ";
-		int stars = 0;
-		cin >> stars;
-		if (cin.fail()) {
-			cin.clear();
-			cin.ignore(1000, '\n');
-			UIManager::printError("Введите число от 1 до 5!");
-			system("pause");
-			continue;
-		}
-		if (stars < 1 || stars > 5) {
-			UIManager::printError("Оценка должна быть от 1 до 5!");
-			system("pause");
-			continue;
-		}
-
 		try {
-			con->setAutoCommit(false);
+			int idx = parseNumber(input, "Неверный номер заказа!");
+			if (idx < 1 || idx >(int)orders.size()) {
+				throw InputValidationException("Неверный номер заказа!");
+			}
+			const OrderBrief target = orders[idx - 1];
 
-			// Отмечаем заказ как оцененный; если уже оценён, ничего не считаем
-			unique_ptr<sql::PreparedStatement> upOrder(con->prepareStatement(
-				"UPDATE orders SET is_rated = 1 WHERE order_id = ? AND client_id = ? "
-				"AND status = 'Доставлен' AND is_rated = 0"));
-			upOrder->setInt(1, target.orderId);
-			upOrder->setInt(2, clientId);
-			if (upOrder->executeUpdate() == 0) {
+			int stars = parseNumber(readLineRaw("Оценка ресторану от 1 до 5 звёзд: "), "Введите число от 1 до 5!");
+			if (stars < 1 || stars > 5) {
+				throw InputValidationException("Оценка должна быть от 1 до 5!");
+			}
+
+			try {
+				con->setAutoCommit(false);
+
+				// Отмечаем заказ как оцененный; если уже оценён, ничего не считаем
+				unique_ptr<sql::PreparedStatement> upOrder(con->prepareStatement(
+					"UPDATE orders SET is_rated = 1 WHERE order_id = ? AND client_id = ? "
+					"AND status = 'Доставлен' AND is_rated = 0"));
+				upOrder->setInt(1, target.orderId);
+				upOrder->setInt(2, clientId);
+				if (upOrder->executeUpdate() == 0) {
+					con->rollback();
+					con->setAutoCommit(true);
+					throw OrderException("Заказ уже оценен или недоступен.");
+				}
+
+				// Пересчёт среднего рейтинга ресторана
+				unique_ptr<sql::PreparedStatement> upRest(con->prepareStatement(
+					"UPDATE restaurants SET rating = (rating * rating_counts + ?) / (rating_counts + 1), "
+					"rating_counts = rating_counts + 1 WHERE restaurant_id = ?"));
+				upRest->setDouble(1, stars);
+				upRest->setInt(2, target.restaurantId);
+				upRest->executeUpdate();
+
+				con->commit();
+				con->setAutoCommit(true);
+			}
+			catch (sql::SQLException& e) {
 				con->rollback();
 				con->setAutoCommit(true);
-				UIManager::printError("Заказ уже оценен или недоступен.");
-				system("pause");
-				continue;
+				throw StorageException(string("Ошибка сохранения оценки: ") + e.what());
 			}
-
-			// Пересчёт среднего рейтинга ресторана
-			unique_ptr<sql::PreparedStatement> upRest(con->prepareStatement(
-				"UPDATE restaurants SET rating = (rating * rating_counts + ?) / (rating_counts + 1), "
-				"rating_counts = rating_counts + 1 WHERE restaurant_id = ?"));
-			upRest->setDouble(1, stars);
-			upRest->setInt(2, target.restaurantId);
-			upRest->executeUpdate();
-
-			con->commit();
-			con->setAutoCommit(true);
+			recordAction("Оценка", "Заказ #" + to_string(target.orderId) + " оценён на " + to_string(stars) + " из 5 (ресторан: " + target.restaurantName + ")");
 			UIManager::printSuccess("Спасибо! Ресторану выставлено " + to_string(stars) + " из 5.");
+			system("pause");
 		}
-		catch (sql::SQLException& e) {
-			con->rollback();
-			con->setAutoCommit(true);
-			UIManager::printError(string("Ошибка сохранения оценки: ") + e.what());
-		}
-		system("pause");
+		catch (sql::SQLException& e) { reportError(e); }
+		catch (const std::exception& e) { reportError(e); }
 	}
 }
 
-// Проверка белорусского номера: +375 и 9 цифр
-static bool isValidPhone(const string& phone) {
-	if (phone.size() != 13 || phone.substr(0, 4) != "+375") return false;
-	for (size_t i = 4; i < phone.size(); i++) {
-		if (!isdigit((unsigned char)phone[i])) return false;
-	}
-	return true;
-}
-
-// Строка из консоли без лишних пробелов по краям
-static string readLineRaw(const string& prompt) {
-	cout << prompt;
-	string s;
-	getline(cin, s);
-	size_t start = s.find_first_not_of(" \r");
-	if (start == string::npos) return "";
-	size_t end = s.find_last_not_of(" \r");
-	return s.substr(start, end - start + 1);
-}
-
-// Смена пароля: сначала проверяем старый, затем новый вводим дважды
-static void changePassword(sql::Connection* con, int userId) {
-	system("cls");
-	UIManager::printMenuHeader("Смена пароля");
-	try {
-		unique_ptr<sql::PreparedStatement> ps(con->prepareStatement("SELECT password_hash FROM users WHERE id = ?"));
-		ps->setInt(1, userId);
-		unique_ptr<sql::ResultSet> res(ps->executeQuery());
-		if (!res->next()) {
-			UIManager::printError("Пользователь не найден.");
-			system("pause");
-			return;
-		}
-		string storedHash = res->getString("password_hash");
-
-		cout << "Текущий пароль: ";
-		string current = getPasswordWindows();
-		if (Hash(current) != storedHash) {
-			UIManager::printError("Неверный текущий пароль!");
-			system("pause");
-			return;
-		}
-
-		cout << "\nНовый пароль: ";
-		string p1 = getPasswordWindows();
-		cout << "\nПовторите новый пароль: ";
-		string p2 = getPasswordWindows();
-
-		if (p1.empty()) {
-			UIManager::printError("Пароль не может быть пустым!");
-			system("pause");
-			return;
-		}
-		if (p1 != p2) {
-			UIManager::printError("Пароли не совпадают!");
-			system("pause");
-			return;
-		}
-		if (p1 == current) {
-			UIManager::printError("Новый пароль совпадает со старым!");
-			system("pause");
-			return;
-		}
-
-		unique_ptr<sql::PreparedStatement> up(con->prepareStatement("UPDATE users SET password_hash = ? WHERE id = ?"));
-		up->setString(1, Hash(p1));
-		up->setInt(2, userId);
-		up->executeUpdate();
-		UIManager::printSuccess("Пароль изменен.");
-	}
-	catch (sql::SQLException& e) {
-		UIManager::printError(string("Ошибка смены пароля: ") + e.what());
-	}
-	system("pause");
-}
-
-// Профиль клиента: ФИ, телефон и пароль
-static void profileMenu(sql::Connection* con, int userId) {
-	while (true) {
-		string name, surname, phone, createdAt;
-		try {
-			unique_ptr<sql::PreparedStatement> ps(con->prepareStatement(
-				"SELECT name, surname, phone, created_at FROM users WHERE id = ?"));
-			ps->setInt(1, userId);
-			unique_ptr<sql::ResultSet> res(ps->executeQuery());
-			if (res->next()) {
-				name = res->getString("name");
-				surname = res->getString("surname");
-				phone = res->getString("phone");
-				createdAt = res->getString("created_at");
-			}
-		}
-		catch (sql::SQLException& e) {
-			UIManager::printError(string("Ошибка загрузки профиля: ") + e.what());
-			system("pause");
-			return;
-		}
-
-		system("cls");
-		UIManager::printMenuHeader("Профиль");
-		cout << "ФИ:                " << surname << " " << name << "\n";
-		cout << "Телефон:           " << phone << "\n";
-		cout << "Дата регистрации:  " << createdAt.substr(0, 10) << "\n";
-
-		cout << "\n=== КОМАНДЫ ===\n";
-		cout << "[1] - Изменить ФИ\n";
-		cout << "[2] - Изменить телефон\n";
-		cout << "[3] - Сменить пароль\n";
-		cout << "[0] - Назад\n";
-		cout << "\nВаш выбор: ";
-
-		string input;
-		cin >> input;
-		cin.ignore(1000, '\n');
-
-		if (input == "0") {
-			return;
-		}
-		else if (input == "1") {
-			string newName = readLineRaw("Новое имя: ");
-			string newSurname = readLineRaw("Новая фамилия: ");
-			if (newName.empty() || newSurname.empty()) {
-				UIManager::printError("Имя и фамилия не могут быть пустыми!");
-			}
-			else {
-				try {
-					unique_ptr<sql::PreparedStatement> up(con->prepareStatement(
-						"UPDATE users SET name = ?, surname = ? WHERE id = ?"));
-					up->setString(1, newName);
-					up->setString(2, newSurname);
-					up->setInt(3, userId);
-					up->executeUpdate();
-					UIManager::printSuccess("Имя и фамилия изменены.");
-				}
-				catch (sql::SQLException& e) {
-					UIManager::printError(string("Ошибка сохранения: ") + e.what());
-				}
-			}
-			system("pause");
-		}
-		else if (input == "2") {
-			string newPhone = readLineRaw("Новый телефон (+375 и 9 цифр): ");
-			if (!isValidPhone(newPhone)) {
-				UIManager::printError("Телефон должен быть в формате +375 и 9 цифр!");
-			}
-			else {
-				try {
-					unique_ptr<sql::PreparedStatement> chk(con->prepareStatement(
-						"SELECT COUNT(*) FROM users WHERE phone = ? AND id <> ?"));
-					chk->setString(1, newPhone);
-					chk->setInt(2, userId);
-					unique_ptr<sql::ResultSet> res(chk->executeQuery());
-					if (res->next() && res->getInt(1) > 0) {
-						UIManager::printError("Этот телефон уже используется другим пользователем!");
-					}
-					else {
-						unique_ptr<sql::PreparedStatement> up(con->prepareStatement(
-							"UPDATE users SET phone = ? WHERE id = ?"));
-						up->setString(1, newPhone);
-						up->setInt(2, userId);
-						up->executeUpdate();
-						UIManager::printSuccess("Телефон изменен.");
-					}
-				}
-				catch (sql::SQLException& e) {
-					UIManager::printError(string("Ошибка сохранения: ") + e.what());
-				}
-			}
-			system("pause");
-		}
-		else if (input == "3") {
-			changePassword(con, userId);
-		}
-		else {
-			UIManager::printError("Неверная команда!");
-			system("pause");
-		}
-	}
-}
+// ====================== МЕНЮ КЛИЕНТА ======================
 
 void menuClient(User user) {
 	system("cls");
 	cout << "Добро пожаловать в систему, " << user.getFullName() << "!\n";
 	UIManager::printMenuHeader("Меню клиента");
 
-	vector<Restaurant> restaurants = getRestaurants(connectToDatabase().get());
+	vector<Restaurant> restaurants;
+	try {
+		restaurants = getRestaurants(connectToDatabase().get());
+	}
+	catch (sql::SQLException& e) { reportError(e); return; }
+	catch (const std::exception& e) { reportError(e); return; }
+
 	vector<Restaurant*> restaurantPtrs;
 	for (auto& r : restaurants) {
 		restaurantPtrs.push_back(&r);
@@ -416,61 +453,60 @@ void menuClient(User user) {
 		cout << "[s20] - Сортировать рестораны по рейтингу (возр)\n";
 		cout << "[s21] - Сортировать рестораны по рейтингу (убыв)\n";
 		cout << "[0] - Выход\n";
-		cout << "\nВаш выбор: ";
 
-		string input;
-		cin >> input;
-
+		string input = readLineRaw("\nВаш выбор: ");
 		if (input == "0") {
 			break;
 		}
-		else if (input == "a" || input == "A") {
-			handleClientOrders(connectToDatabase().get(), user.getId(), true);
-		}
-		else if (input == "h" || input == "H") {
-			handleClientOrders(connectToDatabase().get(), user.getId(), false);
-		}
-		else if (input == "r" || input == "R") {
-			rateOrders(connectToDatabase().get(), user.getId());
-		}
-		else if (input == "p" || input == "P") {
-			profileMenu(connectToDatabase().get(), user.getId());
-		}
-		else if (input.length() == 3 && input[0] == 's') {
-			if (input == "s10") {
-				sort(restaurantPtrs.begin(), restaurantPtrs.end(), [](Restaurant* a, Restaurant* b) { return a->cmp10(*b); });
+
+		try {
+			if (input == "a" || input == "A") {
+				handleClientOrders(connectToDatabase().get(), user.getId(), true);
 			}
-			else if (input == "s11") {
-				sort(restaurantPtrs.begin(), restaurantPtrs.end(), [](Restaurant* a, Restaurant* b) { return a->cmp11(*b); });
+			else if (input == "h" || input == "H") {
+				handleClientOrders(connectToDatabase().get(), user.getId(), false);
 			}
-			else if (input == "s20") {
-				sort(restaurantPtrs.begin(), restaurantPtrs.end(), [](Restaurant* a, Restaurant* b) { return a->cmp20(*b); });
+			else if (input == "r" || input == "R") {
+				rateOrders(connectToDatabase().get(), user.getId());
 			}
-			else if (input == "s21") {
-				sort(restaurantPtrs.begin(), restaurantPtrs.end(), [](Restaurant* a, Restaurant* b) { return a->cmp21(*b); });
+			else if (input == "p" || input == "P") {
+				profileMenu(connectToDatabase().get(), user.getId());
 			}
-		}
-		else {
-			try {
-				int choice = stoi(input);
-				if (choice > 0 && choice <= (int)restaurantPtrs.size()) {
-					// Передаем id текущего пользователя (user.getId())
-					handleRestaurantMenu(restaurantPtrs[choice - 1], connectToDatabase().get(), user.getId());
+			else if (input.length() == 3 && input[0] == 's') {
+				if (input == "s10") {
+					sort(restaurantPtrs.begin(), restaurantPtrs.end(), [](Restaurant* a, Restaurant* b) { return a->cmp10(*b); });
+				}
+				else if (input == "s11") {
+					sort(restaurantPtrs.begin(), restaurantPtrs.end(), [](Restaurant* a, Restaurant* b) { return a->cmp11(*b); });
+				}
+				else if (input == "s20") {
+					sort(restaurantPtrs.begin(), restaurantPtrs.end(), [](Restaurant* a, Restaurant* b) { return a->cmp20(*b); });
+				}
+				else if (input == "s21") {
+					sort(restaurantPtrs.begin(), restaurantPtrs.end(), [](Restaurant* a, Restaurant* b) { return a->cmp21(*b); });
 				}
 				else {
-					cout << "\n[!] Неверный номер ресторана!\n";
-					system("pause");
+					throw InputValidationException("Неверная команда сортировки!");
 				}
 			}
-			catch (...) {
-				cout << "\n[!] Ошибка при вводе!\n";
-				system("pause");
+			else {
+				int choice = parseNumber(input);
+				if (choice < 1 || choice >(int)restaurantPtrs.size()) {
+					throw InputValidationException("Неверный номер ресторана!");
+				}
+				// Передаем id текущего пользователя (user.getId())
+				handleRestaurantMenu(restaurantPtrs[choice - 1], connectToDatabase().get(), user.getId());
 			}
 		}
+		catch (sql::SQLException& e) { reportError(e); }
+		catch (const std::exception& e) { reportError(e); }
+
 		system("cls");
 		UIManager::printMenuHeader("Меню клиента");
 	}
 }
+
+// ====================== МЕНЮ РЕСТОРАНА, ПОИСК, СОРТИРОВКА, КОРЗИНА ======================
 
 // Приведение строки к нижнему регистру: латиница через tolower, кириллица в UTF-8 вручную
 static string toLowerRu(const string& s) {
@@ -513,16 +549,9 @@ static void addDishToCart(const MenuItem* item, map<int, int>& cart) {
 	system("cls");
 	item->displayFullInfo();
 
-	cout << "\nСколько штук добавить в заказ? (0 - отмена): ";
-	int qty;
-	cin >> qty;
+	int qty = parseNumber(readLineRaw("\nСколько штук добавить в заказ? (0 - отмена): "), "Ошибка ввода количества!");
 
-	if (cin.fail()) {
-		cin.clear();
-		cin.ignore(1000, '\n');
-		UIManager::printError("Ошибка ввода количества!");
-	}
-	else if (qty > 0) {
+	if (qty > 0) {
 		cart[item->getId()] += qty;
 		UIManager::printSuccess("Добавлено в заказ (" + to_string(qty) + " шт.)!");
 	}
@@ -535,10 +564,7 @@ static void addDishToCart(const MenuItem* item, map<int, int>& cart) {
 static void searchDishes(const vector<unique_ptr<MenuItem>>& menuItems, map<int, int>& cart) {
 	system("cls");
 	UIManager::printMenuHeader("Поиск блюда");
-	cout << "Введите часть названия (пустой ввод - отмена): ";
-	cin.ignore(1000, '\n');
-	string query;
-	getline(cin, query);
+	string query = readLineRaw("Введите часть названия (пустой ввод - отмена): ");
 	if (query.empty()) return;
 
 	vector<int> found;
@@ -557,32 +583,156 @@ static void searchDishes(const vector<unique_ptr<MenuItem>>& menuItems, map<int,
 	}
 
 	for (size_t k = 0; k < found.size(); k++) {
-		const auto& item = menuItems[found[k]];
-		stringstream ssPrice;
-		ssPrice << fixed << setprecision(2) << item->getPrice();
-		cout << "[" << (k + 1) << "] " << item->getName() << " — " << ssPrice.str() << " BYN\n";
+		cout << "[" << (k + 1) << "] " << *menuItems[found[k]] << "\n";
 	}
 
 	cout << "\n=== КОМАНДЫ ===\n";
 	cout << "[1-" << found.size() << "] - Открыть блюдо и добавить в заказ\n";
 	cout << "[0] - Назад к меню ресторана\n";
-	cout << "\nВаш выбор: ";
 
-	string input;
-	cin >> input;
+	string input = readLineRaw("\nВаш выбор: ");
 	if (input == "0") return;
 
-	int choice = 0;
-	try { choice = stoi(input); }
-	catch (...) { choice = 0; }
+	int choice = parseNumber(input, "Неверный номер блюда!");
 	if (choice < 1 || choice >(int)found.size()) {
-		UIManager::printError("Неверный номер блюда!");
-		system("pause");
-		return;
+		throw InputValidationException("Неверный номер блюда!");
 	}
 
 	addDishToCart(menuItems[found[choice - 1]].get(), cart);
 	system("pause");
+}
+
+// Подменю сортировки меню ресторана
+static void handleSortMenu(vector<unique_ptr<MenuItem>>& menuItems) {
+	while (true) {
+		system("cls");
+		UIManager::printMenuHeader("Сортировка меню");
+		cout << "[1] По названию (А-Я)\n";
+		cout << "[2] По названию (Я-А)\n";
+		cout << "[3] По цене (сначала дешевле)\n";
+		cout << "[4] По цене (сначала дороже)\n";
+		cout << "[5] По весу/объему (возрастание)\n";
+		cout << "[6] По весу/объему (убывание)\n";
+		cout << "[7] По типу блюда (А-Я)\n";
+		cout << "[8] По типу блюда (Я-А)\n";
+		cout << "[0] Назад в меню\n";
+
+		string sortInput = readLineRaw("\nВаш выбор сортировки: ");
+		if (sortInput == "0") return;
+
+		try {
+			auto strategy = makeSortStrategy(sortInput);
+			strategy->sort(menuItems);
+			UIManager::printSuccess(strategy->description());
+			system("pause");
+			return;
+		}
+		catch (const std::exception& e) { reportError(e); }
+	}
+}
+
+// Корзина: просмотр, изменение, очистка и оформление заказа.
+// Возвращает true, если заказ оформлен (тогда меню ресторана закрывается)
+static bool handleCart(const vector<unique_ptr<MenuItem>>& menuItems, map<int, int>& cart,
+	sql::Connection* con, Restaurant* restaurant, int clientId) {
+	while (true) {
+		system("cls");
+		UIManager::printMenuHeader("Ваш текущий заказ");
+
+		if (cart.empty()) {
+			cout << "Корзина пуста.\n\n";
+			system("pause");
+			return false;
+		}
+
+		double totalSum = 0.0;
+		vector<int> cartDishIds;
+		int index = 1;
+
+		for (const auto& pair : cart) {
+			int dishId = pair.first;
+			int qty = pair.second;
+
+			for (const auto& item : menuItems) {
+				if (item->getId() == dishId) {
+					double itemTotal = item->getPrice() * qty;
+					totalSum += itemTotal;
+					cartDishIds.push_back(dishId);
+					cout << "[" << index++ << "] " << item->getName()
+						<< " — " << qty << " шт. x " << item->getPrice()
+						<< " BYN = " << itemTotal << " BYN\n";
+					break;
+				}
+			}
+		}
+		cout << "----------------------------------------\n";
+		cout << "ИТОГО: " << totalSum << " BYN\n\n";
+
+		cout << "=== ДЕЙСТВИЯ С ЗАКАЗОМ ===\n";
+		cout << "[1-" << cartDishIds.size() << "] - Изменить количество / Удалить позицию\n";
+		cout << "[o] - Подтвердить и оформить заказ\n";
+		cout << "[clear] - Очистить весь заказ\n";
+		cout << "[0] - Вернуться в меню ресторана\n";
+
+		string cartInput = readLineRaw("\nВаш выбор: ");
+		if (cartInput == "0") {
+			return false;
+		}
+
+		try {
+			if (cartInput == "o" || cartInput == "O") {
+				// Финальное оформление заказа
+				string address = readLineRaw("\nВведите адрес доставки: ");
+				string comm = readLineRaw("Введите комментарий к заказу('-' - без комментария): ");
+				if (comm == "-") comm = "";
+
+				if (address.empty()) {
+					throw InputValidationException("Адрес доставки не может быть пустым!");
+				}
+
+				// Создаем объект заказа и сохраняем в базу
+				Order newOrder(clientId, restaurant->getId(), address, totalSum, cart, comm);
+				if (!newOrder.saveToDatabase(con)) {
+					throw OrderException("Не удалось сохранить заказ в базу данных.");
+				}
+				stringstream ssSum;
+				ssSum << fixed << setprecision(2) << totalSum;
+				recordAction("Заказ", "Создан заказ #" + to_string(newOrder.getOrderId()) + " в ресторане \"" + restaurant->getName() + "\" на сумму " + ssSum.str() + " BYN");
+				UIManager::printSuccess("Заказ успешно оформлен! Номер заказа: #" + to_string(newOrder.getOrderId()));
+				cart.clear();
+				system("pause");
+				return true;
+			}
+			else if (cartInput == "clear") {
+				cart.clear();
+				UIManager::printSuccess("Корзина полностью очищена!");
+				system("pause");
+				return false;
+			}
+			else {
+				int itemIdx = parseNumber(cartInput);
+				if (itemIdx < 1 || itemIdx >(int)cartDishIds.size()) {
+					throw InputValidationException("Неверный номер позиции!");
+				}
+				int targetDishId = cartDishIds[itemIdx - 1];
+				int newQty = parseNumber(
+					readLineRaw("Введите новое количество (введите 0, чтобы удалить позицию): "),
+					"Некорректный ввод числа!");
+
+				if (newQty <= 0) {
+					cart.erase(targetDishId);
+					UIManager::printSuccess("Позиция удалена из заказа.");
+				}
+				else {
+					cart[targetDishId] = newQty;
+					UIManager::printSuccess("Количество обновлено.");
+				}
+				system("pause");
+			}
+		}
+		catch (sql::SQLException& e) { reportError(e); }
+		catch (const std::exception& e) { reportError(e); }
+	}
 }
 
 // Функция работы с меню ресторана и корзиной
@@ -604,9 +754,7 @@ void handleRestaurantMenu(Restaurant* restaurant, sql::Connection* con, int clie
 		}
 	}
 	catch (sql::SQLException& e) {
-		UIManager::printError(string("Ошибка загрузки меню: ") + e.what());
-		system("pause");
-		return;
+		throw StorageException(string("Ошибка загрузки меню: ") + e.what());
 	}
 
 	// Корзина: ключ = dish_id, значение = количество
@@ -651,243 +799,36 @@ void handleRestaurantMenu(Restaurant* restaurant, sql::Connection* con, int clie
 		}
 		cout << "[c] - Просмотреть и редактировать мой заказ (в корзине позиций: " << cart.size() << ")\n";
 		cout << "[0] - Назад к выбору ресторана\n";
-		cout << "\nВаш выбор: ";
 
-		string input;
-		cin >> input;
-
+		string input = readLineRaw("\nВаш выбор: ");
 		if (input == "0") {
 			break;
 		}
-		else if (input == "c" || input == "C") {
-			// Подменю просмотра и редактирования корзины
-			bool exitToMenu = false;
-			while (!exitToMenu) {
-				system("cls");
-				UIManager::printMenuHeader("Ваш текущий заказ");
 
-				if (cart.empty()) {
-					cout << "Корзина пуста.\n\n";
-					system("pause");
-					break;
-				}
-
-				double totalSum = 0.0;
-				vector<int> cartDishIds;
-				int index = 1;
-
-				for (const auto& pair : cart) {
-					int dishId = pair.first;
-					int qty = pair.second;
-
-					for (const auto& item : menuItems) {
-						if (item->getId() == dishId) {
-							double itemTotal = item->getPrice() * qty;
-							totalSum += itemTotal;
-							cartDishIds.push_back(dishId);
-							cout << "[" << index++ << "] " << item->getName()
-								<< " — " << qty << " шт. x " << item->getPrice()
-								<< " BYN = " << itemTotal << " BYN\n";
-							break;
-						}
-					}
-				}
-				cout << "----------------------------------------\n";
-				cout << "ИТОГО: " << totalSum << " BYN\n\n";
-
-				cout << "=== ДЕЙСТВИЯ С ЗАКАЗОМ ===\n";
-				cout << "[1-" << cartDishIds.size() << "] - Изменить количество / Удалить позицию\n";
-				cout << "[o] - Подтвердить и оформить заказ\n";
-				cout << "[clear] - Очистить весь заказ\n";
-				cout << "[0] - Вернуться в меню ресторана\n";
-				cout << "\nВаш выбор: ";
-
-				string cartInput;
-				cin >> cartInput;
-
-				if (cartInput == "0") {
-					break;
-				}
-				else if (cartInput == "o" || cartInput == "O") {
-					// Финальное оформление заказа
-					cin.ignore(1000, '\n');
-					string address, comm;
-					cout << "\nВведите адрес доставки: ";
-					getline(cin, address);
-					cout << "Введите комментарий к заказу('-' - без комментария): ";
-					getline(cin, comm);
-					if (comm == "-") comm = "";
-
-					if (address.empty()) {
-						UIManager::printError("Адрес доставки не может быть пустым!");
-						system("pause");
-						continue;
-					}
-
-					// Создаем объект заказа и сохраняем в базу
-					Order newOrder(clientId, restaurant->getId(), address, totalSum, cart, comm);
-					if (newOrder.saveToDatabase(con)) {
-						UIManager::printSuccess("Заказ успешно оформлен! Номер заказа: #" + to_string(newOrder.getOrderId()));
-						cart.clear(); // Очищаем корзину
-						system("pause");
-						return; // Сразу выходим из меню ресторана обратно к списку ресторанов!
-					}
-					else {
-						UIManager::printError("Не удалось сохранить заказ в базу данных.");
-						system("pause");
-					}
-				}
-				else if (cartInput == "clear") {
-					cart.clear();
-					UIManager::printSuccess("Корзина полностью очищена!");
-					system("pause");
-					break;
-				}
-				else {
-					try {
-						int itemIdx = stoi(cartInput);
-						if (itemIdx > 0 && itemIdx <= (int)cartDishIds.size()) {
-							int targetDishId = cartDishIds[itemIdx - 1];
-							cout << "Введите новое количество (введите 0, чтобы удалить позицию): ";
-							int newQty;
-							cin >> newQty;
-
-							if (cin.fail()) {
-								cin.clear();
-								cin.ignore(1000, '\n');
-								UIManager::printError("Некорректный ввод числа!");
-							}
-							else if (newQty <= 0) {
-								cart.erase(targetDishId);
-								UIManager::printSuccess("Позиция удалена из заказа.");
-							}
-							else {
-								cart[targetDishId] = newQty;
-								UIManager::printSuccess("Количество обновлено.");
-							}
-						}
-						else {
-							UIManager::printError("Неверный номер позиции!");
-						}
-					}
-					catch (...) {
-						UIManager::printError("Неверная команда!");
-					}
-					system("pause");
+		try {
+			if (input == "c" || input == "C") {
+				if (handleCart(menuItems, cart, con, restaurant, clientId)) {
+					return; // Заказ оформлен: сразу выходим к списку ресторанов
 				}
 			}
-		}
-		else if (input == "f" || input == "F") {
-			searchDishes(menuItems, cart);
-		}
-		else if (input == "s" || input == "S") {
-			// Отдельное подменю сортировки
-			while (true) {
-				system("cls");
-				UIManager::printMenuHeader("Сортировка меню");
-				cout << "[1] По названию (А-Я)\n";
-				cout << "[2] По названию (Я-А)\n";
-				cout << "[3] По цене (сначала дешевле)\n";
-				cout << "[4] По цене (сначала дороже)\n";
-				cout << "[5] По весу/объему (возрастание)\n";
-				cout << "[6] По весу/объему (убывание)\n";
-				cout << "[7] По типу блюда (А-Я)\n";
-				cout << "[8] По типу блюда (Я-А)\n";
-				cout << "[0] Назад в меню\n";
-				cout << "\nВаш выбор сортировки: ";
-
-				string sortInput;
-				cin >> sortInput;
-
-				if (sortInput == "0") {
-					break;
+			else if (input == "f" || input == "F") {
+				searchDishes(menuItems, cart);
+			}
+			else if (input == "s" || input == "S") {
+				handleSortMenu(menuItems);
+			}
+			else {
+				// Пользователь выбрал блюдо по номеру из таблицы
+				int choice = parseNumber(input);
+				if (choice < 1 || choice >(int)menuItems.size()) {
+					throw InputValidationException("Неверный номер блюда!");
 				}
-				else if (sortInput == "1") {
-					sort(menuItems.begin(), menuItems.end(), [](const unique_ptr<MenuItem>& a, const unique_ptr<MenuItem>& b) {
-						return a->getName() < b->getName();
-						});
-					UIManager::printSuccess("Меню отсортировано по названию (А-Я)");
-					system("pause");
-					break;
-				}
-				else if (sortInput == "2") {
-					sort(menuItems.begin(), menuItems.end(), [](const unique_ptr<MenuItem>& a, const unique_ptr<MenuItem>& b) {
-						return a->getName() > b->getName();
-						});
-					UIManager::printSuccess("Меню отсортировано по названию (Я-А)");
-					system("pause");
-					break;
-				}
-				else if (sortInput == "3") {
-					sort(menuItems.begin(), menuItems.end(), [](const unique_ptr<MenuItem>& a, const unique_ptr<MenuItem>& b) {
-						return a->getPrice() < b->getPrice();
-						});
-					UIManager::printSuccess("Меню отсортировано по цене (возрастание)");
-					system("pause");
-					break;
-				}
-				else if (sortInput == "4") {
-					sort(menuItems.begin(), menuItems.end(), [](const unique_ptr<MenuItem>& a, const unique_ptr<MenuItem>& b) {
-						return a->getPrice() > b->getPrice();
-						});
-					UIManager::printSuccess("Меню отсортировано по цене (убывание)");
-					system("pause");
-					break;
-				}
-				else if (sortInput == "5") {
-					sort(menuItems.begin(), menuItems.end(), [](const unique_ptr<MenuItem>& a, const unique_ptr<MenuItem>& b) {
-						return a->getWeightOrVolume() < b->getWeightOrVolume();
-						});
-					UIManager::printSuccess("Меню отсортировано по весу/объему (возрастание)");
-					system("pause");
-					break;
-				}
-				else if (sortInput == "6") {
-					sort(menuItems.begin(), menuItems.end(), [](const unique_ptr<MenuItem>& a, const unique_ptr<MenuItem>& b) {
-						return a->getWeightOrVolume() > b->getWeightOrVolume();
-						});
-					UIManager::printSuccess("Меню отсортировано по весу/объему (убывание)");
-					system("pause");
-					break;
-				}
-				else if (sortInput == "7") {
-					sort(menuItems.begin(), menuItems.end(), [](const unique_ptr<MenuItem>& a, const unique_ptr<MenuItem>& b) {
-						return a->getItemTypeRus() < b->getItemTypeRus();
-						});
-					UIManager::printSuccess("Меню отсортировано по типу (А-Я)");
-					system("pause");
-					break;
-				}
-				else if (sortInput == "8") {
-					sort(menuItems.begin(), menuItems.end(), [](const unique_ptr<MenuItem>& a, const unique_ptr<MenuItem>& b) {
-						return a->getItemTypeRus() > b->getItemTypeRus();
-						});
-					UIManager::printSuccess("Меню отсортировано по типу (Я-А)");
-					system("pause");
-					break;
-				}
-				else {
-					UIManager::printError("Неверный выбор сортировки!");
-					system("pause");
-				}
+				addDishToCart(menuItems[choice - 1].get(), cart);
+				system("pause");
 			}
 		}
-		else {
-			// Пользователь выбрал блюдо по номеру из таблицы
-			try {
-				int choice = stoi(input);
-				if (choice > 0 && choice <= (int)menuItems.size()) {
-					addDishToCart(menuItems[choice - 1].get(), cart);
-				}
-				else {
-					UIManager::printError("Неверный номер блюда!");
-				}
-			}
-			catch (...) {
-				UIManager::printError("Ошибка при вводе команды!");
-			}
-			system("pause");
-		}
+		catch (sql::SQLException& e) { reportError(e); }
+		catch (const std::exception& e) { reportError(e); }
 	}
 }
 
@@ -932,25 +873,24 @@ void showOrderDetails(sql::Connection* con, int orderId, string comment) {
 		cout << "+-----------------------------------+----------+------------+------------+\n\n";
 	}
 	catch (sql::SQLException& e) {
-		UIManager::printError(string("Ошибка при загрузке состава заказа: ") + e.what());
+		throw StorageException(string("Ошибка при загрузке состава заказа: ") + e.what());
 	}
 	system("pause");
 }
 
 // Повтор заказа: позиции старого заказа открывают меню его ресторана с этой корзиной
 void repeatOrder(sql::Connection* con, int clientId, int orderId, int restaurantId) {
+	map<int, int> oldItems;
+	vector<Restaurant> restaurants;
 	try {
 		unique_ptr<sql::PreparedStatement> stRest(
 			con->prepareStatement("SELECT is_active FROM restaurants WHERE restaurant_id = ?"));
 		stRest->setInt(1, restaurantId);
 		unique_ptr<sql::ResultSet> resRest(stRest->executeQuery());
 		if (!resRest->next() || !resRest->getBoolean("is_active")) {
-			UIManager::printError("Ресторан этого заказа сейчас недоступен.");
-			system("pause");
-			return;
+			throw OrderException("Ресторан этого заказа сейчас недоступен.");
 		}
 
-		map<int, int> oldItems;
 		unique_ptr<sql::PreparedStatement> stItems(
 			con->prepareStatement("SELECT dish_id, quantity FROM order_items WHERE order_id = ?"));
 		stItems->setInt(1, orderId);
@@ -959,66 +899,69 @@ void repeatOrder(sql::Connection* con, int clientId, int orderId, int restaurant
 			oldItems[resItems->getInt("dish_id")] = resItems->getInt("quantity");
 		}
 
-		vector<Restaurant> restaurants = getRestaurants(con);
-		Restaurant* target = nullptr;
-		for (auto& r : restaurants) {
-			if (r.getId() == restaurantId) { target = &r; break; }
-		}
-		if (!target) {
-			UIManager::printError("Ресторан этого заказа не найден.");
-			system("pause");
-			return;
-		}
-
-		handleRestaurantMenu(target, con, clientId, oldItems);
+		restaurants = getRestaurants(con);
 	}
 	catch (sql::SQLException& e) {
-		UIManager::printError(string("Ошибка повтора заказа: ") + e.what());
-		system("pause");
+		throw StorageException(string("Ошибка повтора заказа: ") + e.what());
 	}
+
+	Restaurant* target = nullptr;
+	for (auto& r : restaurants) {
+		if (r.getId() == restaurantId) { target = &r; break; }
+	}
+	if (!target) {
+		throw OrderException("Ресторан этого заказа не найден.");
+	}
+
+	handleRestaurantMenu(target, con, clientId, oldItems);
+}
+
+// ====================== ЗАКАЗЫ КЛИЕНТА ======================
+
+static vector<OrderBrief> loadClientOrders(sql::Connection* con, int clientId, bool isActiveView) {
+	vector<OrderBrief> orders;
+	try {
+		string query = "";
+		if (isActiveView) {
+			// Активные: Новый, В доставке
+			query = "SELECT o.order_id, o.restaurant_id, r.name as rest_name, o.status, o.total_price, o.created_at, o.delivery_address, o.comment "
+				"FROM orders o JOIN restaurants r ON o.restaurant_id = r.restaurant_id "
+				"WHERE o.client_id = ? AND o.status IN ('Новый', 'В доставке') ORDER BY o.created_at DESC";
+		}
+		else {
+			// Завершенные: Доставлен, Отменен
+			query = "SELECT o.order_id, o.restaurant_id, r.name as rest_name, o.status, o.total_price, o.created_at, o.delivery_address, o.comment "
+				"FROM orders o JOIN restaurants r ON o.restaurant_id = r.restaurant_id "
+				"WHERE o.client_id = ? AND o.status IN ('Доставлен', 'Отменен') ORDER BY o.created_at DESC";
+		}
+
+		unique_ptr<sql::PreparedStatement> pstmt(con->prepareStatement(query));
+		pstmt->setInt(1, clientId);
+		unique_ptr<sql::ResultSet> res(pstmt->executeQuery());
+
+		while (res->next()) {
+			OrderBrief ob;
+			ob.orderId = res->getInt("order_id");
+			ob.restaurantId = res->getInt("restaurant_id");
+			ob.restaurantName = res->getString("rest_name");
+			ob.status = res->getString("status");
+			ob.totalPrice = res->getDouble("total_price");
+			ob.createdAt = res->getString("created_at");
+			ob.deliveryAddress = res->getString("delivery_address");
+			ob.comment = res->getString("comment");
+			orders.push_back(ob);
+		}
+	}
+	catch (sql::SQLException& e) {
+		throw StorageException(string("Ошибка загрузки заказов: ") + e.what());
+	}
+	return orders;
 }
 
 // Универсальная функция для просмотра активных или завершенных заказов
 void handleClientOrders(sql::Connection* con, int clientId, bool isActiveView) {
 	while (true) {
-		vector<OrderBrief> orders;
-		try {
-			string query = "";
-			if (isActiveView) {
-				// Активные: Новый, В доставке
-				query = "SELECT o.order_id, o.restaurant_id, r.name as rest_name, o.status, o.total_price, o.created_at, o.delivery_address, o.comment "
-					"FROM orders o JOIN restaurants r ON o.restaurant_id = r.restaurant_id "
-					"WHERE o.client_id = ? AND o.status IN ('Новый', 'В доставке') ORDER BY o.created_at DESC";
-			}
-			else {
-				// Завершенные: Доставлен, Отменен
-				query = "SELECT o.order_id, o.restaurant_id, r.name as rest_name, o.status, o.total_price, o.created_at, o.delivery_address, o.comment "
-					"FROM orders o JOIN restaurants r ON o.restaurant_id = r.restaurant_id "
-					"WHERE o.client_id = ? AND o.status IN ('Доставлен', 'Отменен') ORDER BY o.created_at DESC";
-			}
-
-			unique_ptr<sql::PreparedStatement> pstmt(con->prepareStatement(query));
-			pstmt->setInt(1, clientId);
-			unique_ptr<sql::ResultSet> res(pstmt->executeQuery());
-
-			while (res->next()) {
-				OrderBrief ob;
-				ob.orderId = res->getInt("order_id");
-				ob.restaurantId = res->getInt("restaurant_id");
-				ob.restaurantName = res->getString("rest_name");
-				ob.status = res->getString("status");
-				ob.totalPrice = res->getDouble("total_price");
-				ob.createdAt = res->getString("created_at");
-				ob.deliveryAddress = res->getString("delivery_address");
-				ob.comment = res->getString("comment");
-				orders.push_back(ob);
-			}
-		}
-		catch (sql::SQLException& e) {
-			UIManager::printError(string("Ошибка загрузки заказов: ") + e.what());
-			system("pause");
-			return;
-		}
+		vector<OrderBrief> orders = loadClientOrders(con, clientId, isActiveView);
 
 		system("cls");
 		UIManager::printMenuHeader(isActiveView ? "Активные заказы" : "История заказов");
@@ -1058,134 +1001,100 @@ void handleClientOrders(sql::Connection* con, int clientId, bool isActiveView) {
 		cout << "[1-" << orders.size() << "] - Посмотреть состав и комментарий к заказу\n";
 		if (isActiveView) {
 			cout << "[c+номер] (например: c1) - Отменить активный заказ (если статус 'Новый')\n";
-		}
-		if (isActiveView) {
 			cout << "[r+номер] (например: r1) - Изменить адрес доставки или комментарий\n";
 		}
-		if (!isActiveView) {
+		else {
 			cout << "[r+номер] (например: r1) - Повторить заказ\n";
 		}
 		cout << "[0] - Назад в меню\n";
-		cout << "\nВаш выбор: ";
 
-		string input;
-		cin >> input;
-
+		string input = readLineRaw("\nВаш выбор: ");
 		if (input == "0") {
 			break;
 		}
-		else if (isActiveView && input.length() > 1 && (input[0] == 'c' || input[0] == 'C')) {
-			// Логика отмены заказа
-			try {
-				int idx = stoi(input.substr(1));
-				if (idx > 0 && idx <= (int)orders.size()) {
-					int targetOrderId = orders[idx - 1].orderId;
-					string currentStatus = orders[idx - 1].status;
 
-					if (currentStatus == "Новый") {
-						// Меняем статус на 'Отменен'
-						unique_ptr<sql::PreparedStatement> updateStmt(
-							con->prepareStatement("UPDATE orders SET status = 'Отменен' WHERE order_id = ?")
-						);
-						updateStmt->setInt(1, targetOrderId);
-						updateStmt->executeUpdate();
-						UIManager::printSuccess("Заказ #" + to_string(targetOrderId) + " успешно отменен.");
-					}
-					else {
-						UIManager::printError("Невозможно отменить заказ: он уже передан в доставку!");
-					}
+		try {
+			if (isActiveView && input.length() > 1 && (input[0] == 'c' || input[0] == 'C')) {
+				// Логика отмены заказа
+				int idx = parseNumber(input.substr(1), "Неверный формат команды отмены!");
+				if (idx < 1 || idx >(int)orders.size()) {
+					throw InputValidationException("Неверный номер заказа!");
 				}
-				else {
-					UIManager::printError("Неверный номер заказа!");
+				int targetOrderId = orders[idx - 1].orderId;
+				if (orders[idx - 1].status != "Новый") {
+					throw OrderException("Невозможно отменить заказ: он уже передан в доставку!");
 				}
-			}
-			catch (...) {
-				UIManager::printError("Неверный формат команды отмены!");
-			}
-			system("pause");
-		}
-		else if (isActiveView && input.length() > 1 && (input[0] == 'r' || input[0] == 'R')) {
-			// Логика изменения заказа
-			try {
-				int idx = stoi(input.substr(1));
-				if (idx > 0 && idx <= (int)orders.size()) {
-					int targetOrderId = orders[idx - 1].orderId;
-					string currentAddress = orders[idx - 1].deliveryAddress;
-					string currentComment = orders[idx - 1].comment;
 
-					string newAddress, newComment;
-
-					cout << "\nТекущий адрес доставки: " << currentAddress << "\n";
-					cout << "Текущий комментарий: " << currentComment << "\n";
-
-					cout << "Введите новый адрес доставки (или '-' чтобы оставить без изменений): ";
-					cin.ignore();
-					getline(cin, newAddress);
-
-					cout << "Введите новый комментарий (или '-' чтобы оставить без изменений): ";
-					getline(cin, newComment);
-
-					if (newAddress == "-") newAddress = currentAddress;
-					if (newComment == "-") newComment = currentComment;
-
-					// Обновление адреса и комментария в БД
-					try {
-						unique_ptr<sql::PreparedStatement> updateStmt(con->prepareStatement(
-							"UPDATE orders SET delivery_address = ?, comment = ? WHERE order_id = ?"
-						));
-						updateStmt->setString(1, newAddress);
-						updateStmt->setString(2, newComment);
-						updateStmt->setInt(3, targetOrderId);
-						updateStmt->executeUpdate();
-						UIManager::printSuccess("Адрес доставки и комментарий заказа #" + to_string(targetOrderId) + " успешно обновлены.");
-					}
-					catch (sql::SQLException& e) {
-						UIManager::printError("Ошибка при обновлении заказа: " + string(e.what()));
-					}
-
+				// Меняем статус на 'Отменен'
+				try {
+					unique_ptr<sql::PreparedStatement> updateStmt(
+						con->prepareStatement("UPDATE orders SET status = 'Отменен' WHERE order_id = ?")
+					);
+					updateStmt->setInt(1, targetOrderId);
+					updateStmt->executeUpdate();
 				}
-				else {
-					UIManager::printError("Неверный номер заказа!");
+				catch (sql::SQLException& e) {
+					throw StorageException(string("Ошибка отмены заказа: ") + e.what());
 				}
-			}
-			catch (...) {
-				UIManager::printError("Неверный формат команды изменения!");
-			}
-			system("pause");
-		}
-		else if (!isActiveView && input.length() > 1 && (input[0] == 'r' || input[0] == 'R')) {
-			try {
-				int idx = stoi(input.substr(1));
-				if (idx > 0 && idx <= (int)orders.size()) {
-					repeatOrder(con, clientId, orders[idx - 1].orderId, orders[idx - 1].restaurantId);
-				}
-				else {
-					UIManager::printError("Неверный номер заказа!");
-					system("pause");
-				}
-			}
-			catch (...) {
-				UIManager::printError("Неверный формат команды повтора!");
+				recordAction("Заказ", "Клиент отменил заказ #" + to_string(targetOrderId) + " (статус: Отменен)");
+				UIManager::printSuccess("Заказ #" + to_string(targetOrderId) + " успешно отменен.");
 				system("pause");
 			}
+			else if (isActiveView && input.length() > 1 && (input[0] == 'r' || input[0] == 'R')) {
+				// Логика изменения адреса и комментария
+				int idx = parseNumber(input.substr(1), "Неверный формат команды изменения!");
+				if (idx < 1 || idx >(int)orders.size()) {
+					throw InputValidationException("Неверный номер заказа!");
+				}
+				int targetOrderId = orders[idx - 1].orderId;
+				string currentAddress = orders[idx - 1].deliveryAddress;
+				string currentComment = orders[idx - 1].comment;
 
-		}
-		else {
-			try {
-				int choice = stoi(input);
-				if (choice > 0 && choice <= (int)orders.size()) {
-					showOrderDetails(con, orders[choice - 1].orderId, orders[choice - 1].comment);
+				cout << "\nТекущий адрес доставки: " << currentAddress << "\n";
+				cout << "Текущий комментарий: " << currentComment << "\n";
+
+				string newAddress = readLineRaw("Введите новый адрес доставки (или '-' чтобы оставить без изменений): ");
+				string newComment = readLineRaw("Введите новый комментарий (или '-' чтобы оставить без изменений): ");
+
+				if (newAddress == "-") newAddress = currentAddress;
+				if (newComment == "-") newComment = currentComment;
+				if (newAddress.empty()) {
+					throw InputValidationException("Адрес доставки не может быть пустым!");
 				}
-				else {
-					UIManager::printError("Неверный номер!");
-					system("pause");
+
+				// Обновление адреса и комментария в БД
+				try {
+					unique_ptr<sql::PreparedStatement> updateStmt(con->prepareStatement(
+						"UPDATE orders SET delivery_address = ?, comment = ? WHERE order_id = ?"
+					));
+					updateStmt->setString(1, newAddress);
+					updateStmt->setString(2, newComment);
+					updateStmt->setInt(3, targetOrderId);
+					updateStmt->executeUpdate();
 				}
-			}
-			catch (...) {
-				UIManager::printError("Неверная команда!");
+				catch (sql::SQLException& e) {
+					throw StorageException(string("Ошибка при обновлении заказа: ") + e.what());
+				}
+				UIManager::printSuccess("Адрес доставки и комментарий заказа #" + to_string(targetOrderId) + " успешно обновлены.");
 				system("pause");
 			}
+			else if (!isActiveView && input.length() > 1 && (input[0] == 'r' || input[0] == 'R')) {
+				int idx = parseNumber(input.substr(1), "Неверный формат команды повтора!");
+				if (idx < 1 || idx >(int)orders.size()) {
+					throw InputValidationException("Неверный номер заказа!");
+				}
+				repeatOrder(con, clientId, orders[idx - 1].orderId, orders[idx - 1].restaurantId);
+			}
+			else {
+				int choice = parseNumber(input);
+				if (choice < 1 || choice >(int)orders.size()) {
+					throw InputValidationException("Неверный номер!");
+				}
+				showOrderDetails(con, orders[choice - 1].orderId, orders[choice - 1].comment);
+			}
 		}
+		catch (sql::SQLException& e) { reportError(e); }
+		catch (const std::exception& e) { reportError(e); }
 	}
 }
 
@@ -1211,9 +1120,11 @@ double getOrderWeight(sql::Connection* con, int orderId) {
 	catch (sql::SQLException& e) {
 		std::cerr << "SQL Error in getOrderWeight: " << e.what() << endl;
 	}
-	catch (...) {}
+	catch (const std::exception&) {}
 	return 0.0;
 }
+
+// ====================== МЕНЮ КУРЬЕРА ======================
 
 // Детальный просмотр заказа для курьера (состав + контакты клиента)
 void showCourierOrderDetails(sql::Connection* con, int orderId) {
@@ -1279,7 +1190,8 @@ void showCourierOrderDetails(sql::Connection* con, int orderId) {
 		cout << "+-----------------------------------+----------+------------+------------+\n\n";
 	}
 	catch (sql::SQLException& e) {
-		UIManager::printError(string("Ошибка при загрузке деталей: ") + e.what());
+		// Ошибку показывает меню курьера
+		throw StorageException(string("Ошибка при загрузке деталей заказа: ") + e.what());
 	}
 	system("pause");
 }
@@ -1306,7 +1218,7 @@ void handleWaitingOrders(sql::Connection* con, int courierId) {
 				co.orderId = res->getInt("order_id");
 				co.restaurantName = res->getString("rest_name");
 				co.restaurantAddress = res->getString("rest_address");
-				co.clientFullName = res->getString("name") + " " + res->getString("surname");
+				co.clientFullName = string(res->getString("name")) + " " + string(res->getString("surname"));
 				co.clientPhone = res->getString("phone");
 				co.deliveryAddress = res->getString("delivery_address");
 				co.totalPrice = res->getDouble("total_price");
@@ -1315,9 +1227,7 @@ void handleWaitingOrders(sql::Connection* con, int courierId) {
 			}
 		}
 		catch (sql::SQLException& e) {
-			UIManager::printError(string("Ошибка загрузки заказов: ") + e.what());
-			system("pause");
-			return;
+			throw StorageException(string("Ошибка загрузки заказов: ") + e.what());
 		}
 
 		system("cls");
@@ -1352,55 +1262,53 @@ void handleWaitingOrders(sql::Connection* con, int courierId) {
 		cout << "\n=== КОМАНДЫ ===\n";
 		cout << "[1-" << waitingOrders.size() << "] - Посмотреть полный состав и взять заказ\n";
 		cout << "[0] - Назад\n";
-		cout << "\nВаш выбор: ";
 
-		string input;
-		cin >> input;
-
+		string input = readLineRaw("\nВаш выбор: ");
 		if (input == "0") {
 			break;
 		}
-		else {
+
+		try {
+			int choice = parseNumber(input, "Неверная команда!");
+			if (choice < 1 || choice >(int)waitingOrders.size()) {
+				throw InputValidationException("Неверный номер заказа!");
+			}
+
+			int targetOrderId = waitingOrders[choice - 1].orderId;
+			showCourierOrderDetails(con, targetOrderId);
+
+			int confirm = parseNumber(
+				readLineRaw("Хотите взять этот заказ в доставку? (1 - Да, 0 - Нет): "),
+				"Ответ должен быть 1 (да) или 0 (нет).");
+			if (confirm != 1) {
+				continue;
+			}
+
+			// Закрепляем заказ за курьером и меняем статус
+			int affected = 0;
 			try {
-				int choice = stoi(input);
-				if (choice > 0 && choice <= (int)waitingOrders.size()) {
-					int targetOrderId = waitingOrders[choice - 1].orderId;
-					showCourierOrderDetails(con, targetOrderId);
-
-					cout << "Хотите взять этот заказ в доставку? (1 - Да, 0 - Нет): ";
-					int confirm;
-					cin >> confirm;
-
-					if (confirm == 1) {
-						// Закрепляем заказ за курьером и меняем статус
-						unique_ptr<sql::PreparedStatement> updateStmt(
-							con->prepareStatement("UPDATE orders SET status = 'В доставке', courier_id = ? WHERE order_id = ? AND status = 'Новый'")
-						);
-						updateStmt->setInt(1, courierId);
-						updateStmt->setInt(2, targetOrderId);
-						int affected = updateStmt->executeUpdate();
-
-						if (affected > 0) {
-							UIManager::printSuccess("Заказ #" + to_string(targetOrderId) + " успешно взят в доставку!");
-							system("pause");
-							return; // Возвращаемся в главное меню курьера, где теперь будет активный заказ
-						}
-						else {
-							UIManager::printError("Не удалось взять заказ (возможно, его уже взял другой курьер).");
-							system("pause");
-						}
-					}
-				}
-				else {
-					UIManager::printError("Неверный номер заказа!");
-					system("pause");
-				}
+				unique_ptr<sql::PreparedStatement> updateStmt(
+					con->prepareStatement("UPDATE orders SET status = 'В доставке', courier_id = ? WHERE order_id = ? AND status = 'Новый'")
+				);
+				updateStmt->setInt(1, courierId);
+				updateStmt->setInt(2, targetOrderId);
+				affected = updateStmt->executeUpdate();
 			}
-			catch (...) {
-				UIManager::printError("Неверная команда!");
-				system("pause");
+			catch (sql::SQLException& e) {
+				throw StorageException(string("Ошибка при взятии заказа: ") + e.what());
 			}
+
+			if (affected == 0) {
+				throw OrderException("Не удалось взять заказ (возможно, его уже взял другой курьер).");
+			}
+
+			recordAction("Заказ", "Курьер #" + to_string(courierId) + " взял заказ #" + to_string(targetOrderId) + " (статус: В доставке)");
+			UIManager::printSuccess("Заказ #" + to_string(targetOrderId) + " успешно взят в доставку!");
+			system("pause");
+			return; // Возвращаемся в главное меню курьера, где теперь будет активный заказ
 		}
+		catch (sql::SQLException& e) { reportError(e); }
+		catch (const std::exception& e) { reportError(e); }
 	}
 }
 
@@ -1436,9 +1344,7 @@ void handleCourierHistory(sql::Connection* con, int courierId) {
 		}
 	}
 	catch (sql::SQLException& e) {
-		UIManager::printError(string("Ошибка загрузки истории: ") + e.what());
-		system("pause");
-		return;
+		throw StorageException(string("Ошибка загрузки истории: ") + e.what());
 	}
 
 	system("cls");
@@ -1509,7 +1415,7 @@ void menuCourier(User courier) {
 				activeOrder.orderId = res->getInt("order_id");
 				activeOrder.restaurantName = res->getString("rest_name");
 				activeOrder.restaurantAddress = res->getString("rest_address");
-				activeOrder.clientFullName = res->getString("name") + " " + res->getString("surname");
+				activeOrder.clientFullName = string(res->getString("name")) + " " + string(res->getString("surname"));
 				activeOrder.clientPhone = res->getString("phone");
 				activeOrder.deliveryAddress = res->getString("delivery_address");
 				activeOrder.totalPrice = res->getDouble("total_price");
@@ -1546,67 +1452,70 @@ void menuCourier(User courier) {
 			cout << "[0] - Выход из системы\n";
 		}
 
-		cout << "\nВаш выбор: ";
-		int choice;
-		cin >> choice;
-
-		if (cin.fail()) {
-			cin.clear();
-			cin.ignore(1000, '\n');
-			UIManager::printError("Неверный ввод!");
-			system("pause");
-			continue;
-		}
-
-		if (choice == 9) {
-			changePassword(con.get(), courier.getId());
-			continue;
-		}
-
-		if (choice == 0) {
+		string input = readLineRaw("\nВаш выбор: ");
+		if (input == "0") {
 			break;
 		}
-		else if (hasActiveOrder) {
-			if (choice == 1) {
-				// Используем con.get() вместо создания временного подключения!
-				showCourierOrderDetails(con.get(), activeOrder.orderId);
-			}
-			else if (choice == 2) {
-				cout << "Подтвердите, что заказ #" << activeOrder.orderId << " доставлен клиенту? (1 - Да, 0 - Отмена): ";
-				int confirm;
-				cin >> confirm;
-				if (confirm == 1) {
-					try {
-						// Здесь con уже есть, используем его же или обновляем статус
-						unique_ptr<sql::PreparedStatement> updateStmt(
-							con->prepareStatement("UPDATE orders SET status = 'Доставлен' WHERE order_id = ? AND courier_id = ?")
-						);
-						updateStmt->setInt(1, activeOrder.orderId);
-						updateStmt->setInt(2, courier.getId());
-						updateStmt->executeUpdate();
 
+		// Все действия курьера выполняются здесь: ошибки из функций ловятся ниже
+		try {
+			int choice = parseNumber(input, "Неверный ввод!");
+
+			if (choice == 9) {
+				changePassword(con.get(), courier.getId());
+				continue;
+			}
+
+			bool validChoice = hasActiveOrder ? (choice >= 1 && choice <= 3) : (choice == 1 || choice == 2);
+			if (!validChoice) {
+				throw InputValidationException("Такого пункта нет в меню! Выберите номер из списка.");
+			}
+
+			if (hasActiveOrder) {
+				if (choice == 1) {
+					showCourierOrderDetails(con.get(), activeOrder.orderId);
+				}
+				else if (choice == 2) {
+					int confirm = parseNumber(
+						readLineRaw("Подтвердите, что заказ #" + to_string(activeOrder.orderId) + " доставлен клиенту? (1 - Да, 0 - Отмена): "),
+						"Ответ должен быть 1 (да) или 0 (отмена).");
+					if (confirm == 1) {
+						int affected = 0;
+						try {
+							unique_ptr<sql::PreparedStatement> updateStmt(
+								con->prepareStatement("UPDATE orders SET status = 'Доставлен' WHERE order_id = ? AND courier_id = ?")
+							);
+							updateStmt->setInt(1, activeOrder.orderId);
+							updateStmt->setInt(2, courier.getId());
+							affected = updateStmt->executeUpdate();
+						}
+						catch (sql::SQLException& e) {
+							throw StorageException(string("Ошибка при завершении заказа: ") + e.what());
+						}
+
+						if (affected == 0) {
+							throw OrderException("Заказ #" + to_string(activeOrder.orderId) + " уже не числится в доставке за вами.");
+						}
+
+						recordAction("Заказ", "Курьер #" + to_string(courier.getId()) + " завершил заказ #" + to_string(activeOrder.orderId) + " (статус: Доставлен)");
 						UIManager::printSuccess("Доставка успешно завершена! Заказ переведен в статус 'Доставлен'.");
+						system("pause");
 					}
-					catch (sql::SQLException& e) {
-						UIManager::printError(string("Ошибка при завершении заказа: ") + e.what());
-					}
-					system("pause");
+				}
+				else if (choice == 3) {
+					handleCourierHistory(con.get(), courier.getId());
 				}
 			}
-			else if (choice == 3) {
-				// Передаем con.get()
-				handleCourierHistory(con.get(), courier.getId());
+			else {
+				if (choice == 1) {
+					handleWaitingOrders(con.get(), courier.getId());
+				}
+				else if (choice == 2) {
+					handleCourierHistory(con.get(), courier.getId());
+				}
 			}
 		}
-		else {
-			if (choice == 1) {
-				// Передаем con.get()
-				handleWaitingOrders(con.get(), courier.getId());
-			}
-			else if (choice == 2) {
-				// Передаем con.get()
-				handleCourierHistory(con.get(), courier.getId());
-			}
-		}
+		catch (sql::SQLException& e) { reportError(e); }
+		catch (const std::exception& e) { reportError(e); }
 	}
 }

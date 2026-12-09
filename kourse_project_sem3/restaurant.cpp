@@ -1,13 +1,13 @@
 #include "restaurant.h"
+#include "exceptions.h"
 
 Restaurant::Restaurant()
-	: restaurant_id(0), name(""), address(""), rating(0.0), cuisine(""){}
+	: restaurant_id(0), name(""), address(""), rating(0.0), cuisine("") {}
 
 Restaurant::Restaurant(int restaurant_id, string name, string address, double rating, string cuisine)
 	: restaurant_id(restaurant_id), name(name), address(address), rating(rating), cuisine(cuisine) {}
 
-Restaurant::~Restaurant() {
-}
+Restaurant::~Restaurant() {}
 
 void Restaurant::setName(string n) {
 	name = n;
@@ -37,8 +37,8 @@ double Restaurant::getRating() const {
 	return rating;
 }
 
-int Restaurant::getId() const { 
-	return restaurant_id; 
+int Restaurant::getId() const {
+	return restaurant_id;
 }
 
 void Restaurant::displayInfo() {
@@ -63,7 +63,8 @@ vector <Restaurant> getRestaurants(sql::Connection* con) {
 		}
 	}
 	catch (sql::SQLException& e) {
-		std::cerr << "Ошибка SQL: " << e.what() << std::endl;
+		// Ошибку показывает меню клиента, а не пустой список
+		throw StorageException(string("Ошибка загрузки ресторанов: ") + e.what());
 	}
 	return restaurants;
 }

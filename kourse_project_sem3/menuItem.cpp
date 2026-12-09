@@ -1,5 +1,6 @@
 #include "menuItem.h"
 #include <iostream>
+#include <iomanip>
 
 // --- MenuItem ---
 MenuItem::MenuItem(int id, int restId, string n, double p, string desc, int cal)
@@ -58,7 +59,9 @@ void HotBeverage::displayFullInfo() const {
     cout << "========================================\n";
 }
 
-// --- MenuItemFactory ---
+// --- MenuItemFactory (дружественный класс: вызывает закрытые конструкторы) ---
+// Важно: make_unique здесь не используем, потому что он вызывает конструктор из пространства std,
+// а доступ к закрытому конструктору есть только у MenuItemFactory. Поэтому используем new напрямую.
 unique_ptr<MenuItem> MenuItemFactory::createFromResultSet(sql::ResultSet* res) {
     int id = res->getInt("dish_id");
     int restId = res->getInt("restaurant_id");
@@ -72,17 +75,32 @@ unique_ptr<MenuItem> MenuItemFactory::createFromResultSet(sql::ResultSet* res) {
         string ing = res->getString("ingredient");
         double weight = res->getDouble("weight");
         bool veg = res->getBoolean("is_vegetarian");
-        return make_unique<Dish>(id, restId, name, price, desc, cal, ing, weight, veg);
+        return unique_ptr<MenuItem>(new Dish(id, restId, name, price, desc, cal, ing, weight, veg));
     }
     else if (type == "cold_drink") {
         double vol = res->getDouble("volume");
         bool ice = res->getBoolean("has_ice");
-        return make_unique<ColdBeverage>(id, restId, name, price, desc, cal, vol, ice);
+        return unique_ptr<MenuItem>(new ColdBeverage(id, restId, name, price, desc, cal, vol, ice));
     }
     else if (type == "hot_drink") {
         double vol = res->getDouble("volume");
         double temp = res->getDouble("temperature");
-        return make_unique<HotBeverage>(id, restId, name, price, desc, cal, vol, temp);
+        return unique_ptr<MenuItem>(new HotBeverage(id, restId, name, price, desc, cal, vol, temp));
     }
     return nullptr;
+}
+
+// --- Операторы блюд ---
+ostream& operator<<(ostream& os, const MenuItem& item) {
+    // Сохраняем формат и точность потока, чтобы не испортить вывод дальше
+    ios::fmtflags savedFlags = os.flags();
+    streamsize savedPrecision = os.precision();
+    os << item.getName() << " — " << fixed << setprecision(2) << item.getPrice() << " BYN";
+    os.flags(savedFlags);
+    os.precision(savedPrecision);
+    return os;
+}
+
+bool operator<(const MenuItem& a, const MenuItem& b) {
+    return a.getPrice() < b.getPrice();
 }
