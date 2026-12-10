@@ -31,28 +31,32 @@ namespace UI {
 		// Таблица ресторанов
 		static void printRestaurantsTable(vector<Restaurant*>& restaurants) {
 			cout << "\n";
-			cout << "+-----+---------------------------+----------------------------------+----------+\n";
-			cout << "| No  | Ресторан                  | Адрес                            | Рейтинг  |\n";
-			cout << "+-----+---------------------------+----------------------------------+----------+\n";
+			cout << "+-----+---------------------------+----------------------------------+---------------+----------+\n";
+			cout << "| No  | Ресторан                  | Адрес                            | Тип кухни     | Рейтинг  |\n";
+			cout << "+-----+---------------------------+----------------------------------+---------------+----------+\n";
 
 			for (int i = 0; i < restaurants.size(); i++) {
 				string name = restaurants[i]->getName();
 				string address = restaurants[i]->getAddress();
 				string rating = formatRating(restaurants[i]->getRating());
+				string cuisine = restaurants[i]->getCuisine();
 
 				int nameVisualLen = visualLength(name);
 				int addrVisualLen = visualLength(address);
+				int cuisVisualLen = visualLength(cuisine);
 
 				cout << "| [" << (i + 1) << "]" << (i + 1 < 10 ? " " : "") << "| " << name;
 				for (int j = 0; j < 25 - nameVisualLen; j++) cout << " ";
 				cout << " | " << address;
 				for (int j = 0; j < 32 - addrVisualLen; j++) cout << " ";
+				cout << " | " << cuisine;
+				for (int j = 0; j < 13 - cuisVisualLen; j++) cout << " ";
 				cout << " | " << rating;
 				for (int j = 0; j < 8 - rating.length(); j++) cout << " ";
 				cout << " |\n";
 			}
 
-			cout << "+-----+---------------------------+----------------------------------+----------+\n";
+			cout << "+-----+---------------------------+----------------------------------+---------------+----------+\n";
 		}
 
 		// Разделитель

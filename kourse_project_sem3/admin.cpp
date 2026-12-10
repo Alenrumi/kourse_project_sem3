@@ -711,6 +711,7 @@ static void addDishToOrder(sql::Connection* con, int orderId, int restaurantId) 
     catch (sql::SQLException& e) {
         throw StorageException(string("Ошибка добавления: ") + e.what());
     }
+    syncFilesAfterWrite();
     UIManager::printSuccess("Блюдо добавлено, сумма пересчитана.");
     waitKey();
 }
@@ -771,6 +772,7 @@ static void editOrderItems(sql::Connection* con, int orderId, int restaurantId) 
             catch (sql::SQLException& e) {
                 throw StorageException(string("Ошибка изменения состава: ") + e.what());
             }
+            syncFilesAfterWrite();
             UIManager::printSuccess("Состав обновлен, сумма пересчитана.");
             waitKey();
             });
@@ -792,6 +794,7 @@ static void changeAddress(sql::Connection* con, int orderId) {
     catch (sql::SQLException& e) {
         throw StorageException(string("Ошибка изменения адреса: ") + e.what());
     }
+    syncFilesAfterWrite();
     UIManager::printSuccess("Адрес изменен.");
     waitKey();
 }

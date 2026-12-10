@@ -37,6 +37,10 @@ double Restaurant::getRating() const {
 	return rating;
 }
 
+string Restaurant::getCuisine() const {
+	return cuisine;
+}
+
 int Restaurant::getId() const {
 	return restaurant_id;
 }

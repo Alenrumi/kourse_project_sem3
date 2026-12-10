@@ -7,6 +7,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <utility>
+#include <functional>
 
 inline constexpr const char* HISTORY_LOG_FILE = "action_history.txt";
 
@@ -221,8 +222,19 @@ inline HistoryBuffer<HistoryRecord>& getActionHistory() {
 	return history;
 }
 
+// Крючок после каждой записи в БД: здесь вызывается выгрузка в текстовые файлы
+inline std::function<void()>& afterWriteHook() {
+	static std::function<void()> hook;
+	return hook;
+}
+
+inline void syncFilesAfterWrite() {
+	if (afterWriteHook()) afterWriteHook()();
+}
+
 inline void recordAction(const std::string& category, const std::string& description) {
 	HistoryRecord rec{ currentHistoryTimestamp(), category, description };
 	getActionHistory().push(rec);
 	appendHistoryToFile(rec);
+	syncFilesAfterWrite();
 }

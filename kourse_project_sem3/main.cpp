@@ -21,6 +21,7 @@
 #include "exceptions.h"
 #include "sorting.h"
 #include "historyBuffer.h"
+#include "exporter.h"
 
 using namespace UI;
 
@@ -252,6 +253,23 @@ static void profileMenu(sql::Connection* con, int userId) {
 int main() {
 	SetConsoleCP(65001);
 	SetConsoleOutputCP(65001);
+	afterWriteHook() = []() {
+		logExportError("Выгрузка запущена");
+		try {
+			auto con = connectToDatabase();
+			if (!con) {
+				logExportError("Выгрузка: нет подключения к БД");
+				return;
+			}
+			exportAllToFiles(con.get());
+		}
+		catch (const std::exception& e) {
+			logExportError(string("Выгрузка: ") + e.what());
+		}
+		catch (...) {
+			logExportError("Выгрузка: неизвестная ошибка");
+		}
+		};
 	User user(1);
 	bool loggedIn = false;
 	while (!loggedIn) {
@@ -295,6 +313,7 @@ int main() {
 	catch (sql::SQLException& e) { reportError(e); }
 	catch (const std::exception& e) { reportError(e); }
 
+	syncFilesAfterWrite(); // первичная выгрузка файлов после входа
 	string rights = user.getRights();
 	if (rights == "Admin") menuAdmin(user.getId());
 	else if (rights == "Client") menuClient(user);
@@ -345,22 +364,22 @@ void rateOrders(sql::Connection* con, int clientId) {
 			return;
 		}
 
-		cout << "+-----+----------+---------------------------+------------+----------------+\n";
-		cout << "| No  | ID Зак.  | Ресторан                  | Сумма      | Дата           |\n";
-		cout << "+-----+----------+---------------------------+------------+----------------+\n";
+		cout << "+------+----------+---------------------------+------------+----------------+\n";
+		cout << "| No   | ID Зак.  | Ресторан                  | Сумма      | Дата           |\n";
+		cout << "+------+----------+---------------------------+------------+----------------+\n";
 		for (size_t i = 0; i < orders.size(); i++) {
 			string noStr = "[" + to_string(i + 1) + "]";
 			string idStr = "#" + to_string(orders[i].orderId);
 			stringstream ssPrice;
 			ssPrice << fixed << setprecision(2) << orders[i].totalPrice << " BYN";
 			string dateStr = orders[i].createdAt.substr(0, 10);
-			cout << "| " << UIManager::padRight(noStr, 3)
+			cout << "| " << UIManager::padRight(noStr, 4)
 				<< " | " << UIManager::padRight(idStr, 8)
 				<< " | " << UIManager::padRight(orders[i].restaurantName, 25)
 				<< " | " << UIManager::padRight(ssPrice.str(), 10)
 				<< " | " << UIManager::padRight(dateStr, 14) << " |\n";
 		}
-		cout << "+-----+----------+---------------------------+------------+----------------+\n";
+		cout << "+------+----------+---------------------------+------------+----------------+\n";
 
 		cout << "\n=== КОМАНДЫ ===\n";
 		cout << "[1-" << orders.size() << "] - Оценить заказ\n";
@@ -973,9 +992,9 @@ void handleClientOrders(sql::Connection* con, int clientId, bool isActiveView) {
 		}
 
 		// Вывод таблицы заказов
-		cout << "+-----+----------+---------------------------+------------+------------+----------------+\n";
-		cout << "| No  | ID Зак.  | Ресторан                  | Статус     | Сумма      | Дата           |\n";
-		cout << "+-----+----------+---------------------------+------------+------------+----------------+\n";
+		cout << "+------+----------+---------------------------+------------+------------+----------------+\n";
+		cout << "| No   | ID Зак.  | Ресторан                  | Статус     | Сумма      | Дата           |\n";
+		cout << "+------+----------+---------------------------+------------+------------+----------------+\n";
 
 		for (size_t i = 0; i < orders.size(); i++) {
 			string noStr = "[" + to_string(i + 1) + "]";
@@ -988,14 +1007,14 @@ void handleClientOrders(sql::Connection* con, int clientId, bool isActiveView) {
 
 			string dateStr = orders[i].createdAt.substr(0, 10);
 
-			cout << "| " << UIManager::padRight(noStr, 3)
+			cout << "| " << UIManager::padRight(noStr, 4)
 				<< " | " << UIManager::padRight(idStr, 8)
 				<< " | " << UIManager::padRight(orders[i].restaurantName, 25)
 				<< " | " << UIManager::padRight(orders[i].status, 10)
 				<< " | " << UIManager::padRight(priceStr, 10)
 				<< " | " << UIManager::padRight(dateStr, 14) << " |\n";
 		}
-		cout << "+-----+----------+---------------------------+------------+------------+----------------+\n";
+		cout << "+------+----------+---------------------------+------------+------------+----------------+\n";
 
 		cout << "\n=== КОМАНДЫ ===\n";
 		cout << "[1-" << orders.size() << "] - Посмотреть состав и комментарий к заказу\n";
@@ -1075,6 +1094,7 @@ void handleClientOrders(sql::Connection* con, int clientId, bool isActiveView) {
 				catch (sql::SQLException& e) {
 					throw StorageException(string("Ошибка при обновлении заказа: ") + e.what());
 				}
+				syncFilesAfterWrite();
 				UIManager::printSuccess("Адрес доставки и комментарий заказа #" + to_string(targetOrderId) + " успешно обновлены.");
 				system("pause");
 			}
@@ -1239,9 +1259,9 @@ void handleWaitingOrders(sql::Connection* con, int courierId) {
 			break;
 		}
 
-		cout << "+-----+----------+----------------------+----------------------+---------------------+\n";
-		cout << "| No  | ID Зак.  | Ресторан             | Адрес доставки       | Вес / Сумма         |\n";
-		cout << "+-----+----------+----------------------+----------------------+---------------------+\n";
+		cout << "+------+----------+----------------------+----------------------+---------------------+\n";
+		cout << "| No   | ID Зак.  | Ресторан             | Адрес доставки       | Вес / Сумма         |\n";
+		cout << "+------+----------+----------------------+----------------------+---------------------+\n";
 
 		for (size_t i = 0; i < waitingOrders.size(); i++) {
 			string noStr = "[" + to_string(i + 1) + "]";
@@ -1251,13 +1271,13 @@ void handleWaitingOrders(sql::Connection* con, int courierId) {
 			stringstream ssInfo;
 			ssInfo << fixed << setprecision(0) << weight << "г / " << setprecision(2) << waitingOrders[i].totalPrice << " BYN";
 
-			cout << "| " << UIManager::padRight(noStr, 3)
+			cout << "| " << UIManager::padRight(noStr, 4)
 				<< " | " << UIManager::padRight(idStr, 8)
 				<< " | " << UIManager::padRight(waitingOrders[i].restaurantName, 20)
 				<< " | " << UIManager::padRight(waitingOrders[i].deliveryAddress, 20)
 				<< " | " << UIManager::padRight(ssInfo.str(), 19) << " |\n";
 		}
-		cout << "+-----+----------+----------------------+----------------------+---------------------+\n";
+		cout << "+------+----------+----------------------+----------------------+---------------------+\n";
 
 		cout << "\n=== КОМАНДЫ ===\n";
 		cout << "[1-" << waitingOrders.size() << "] - Посмотреть полный состав и взять заказ\n";

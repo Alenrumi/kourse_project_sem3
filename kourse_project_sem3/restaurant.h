@@ -30,6 +30,7 @@ public:
     string getName() const;
     string getAddress() const;
     double getRating() const;
+    string getCuisine() const;
     int getId() const;
 
 	bool cmp10(const Restaurant& other) const {
